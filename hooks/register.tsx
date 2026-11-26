@@ -48,7 +48,7 @@ function lookFor(i: number): { look: ThemeSetArgs; problems: string[] } {
 // The pane's text color: kept across sessions in $.store, mirrored in state so the pane redraws.
 // The app itself always stays black with white/grey text: the theme has one grey scale for
 // every text and border (sidebar, input box, footer), so a tinted theme would tint all of them.
-const textColor = atom({ plugin: 'powershell-mode', key: 'textColor' } as const, 0, { shape: 'text-1' })
+const textColor = atom({ plugin: 'enhanced-session-info', key: 'textColor' } as const, 0, { shape: 'text-1' })
 
 async function applyLook($: EngineInterface) {
   const { look, problems } = lookFor(0)
@@ -64,20 +64,20 @@ async function chooseTextColor($: EngineInterface, i: number) {
 
 // ─── Activity pane state ─────────────────────────────────────────────────
 const PANE = 'ps-activity'
-const feed = atom({ plugin: 'powershell-mode', key: 'feed' } as const, [] as FeedNode[], { shape: 'feed-1' })
-const turn = atom({ plugin: 'powershell-mode', key: 'turn' } as const, null as TurnInfo | null, { shape: 'turn-1' })
-const usage = atom({ plugin: 'powershell-mode', key: 'usage' } as const, null as UsageInfo | null, { shape: 'usage-2' })
+const feed = atom({ plugin: 'enhanced-session-info', key: 'feed' } as const, [] as FeedNode[], { shape: 'feed-1' })
+const turn = atom({ plugin: 'enhanced-session-info', key: 'turn' } as const, null as TurnInfo | null, { shape: 'turn-1' })
+const usage = atom({ plugin: 'enhanced-session-info', key: 'usage' } as const, null as UsageInfo | null, { shape: 'usage-2' })
 const EXTRA0: Extra = { history: [], toolCounts: [] }
-const extra = atom({ plugin: 'powershell-mode', key: 'extra' } as const, EXTRA0, { shape: 'extra-1' })
+const extra = atom({ plugin: 'enhanced-session-info', key: 'extra' } as const, EXTRA0, { shape: 'extra-1' })
 // which fold-out sections are open in the pane
-const open = atom({ plugin: 'powershell-mode', key: 'open' } as const, [] as string[], { shape: 'open-1' })
+const open = atom({ plugin: 'enhanced-session-info', key: 'open' } as const, [] as string[], { shape: 'open-1' })
 const ZERO: OutSplit = { thinking: 0, text: 0, tools: 0, input: 0, cacheRead: 0, cacheWrite: 0, thinkingHidden: false }
 // split-2: thinking is now the output left after the visible text and tool calls
-const split = atom({ plugin: 'powershell-mode', key: 'split' } as const, ZERO, { shape: 'split-2' })
+const split = atom({ plugin: 'enhanced-session-info', key: 'split' } as const, ZERO, { shape: 'split-2' })
 
 // ─── Live redraw: a tick the pane reads, bumped every second while Claude
 // works and every 30 s when idle (for the "resets in" countdowns).
-const tick = atom({ plugin: 'powershell-mode', key: 'tick' } as const, 0, { shape: 'tick-1' })
+const tick = atom({ plugin: 'enhanced-session-info', key: 'tick' } as const, 0, { shape: 'tick-1' })
 let ticker: Timer | undefined
 let tickerMs = 0
 function runTicker($: EngineInterface, ms: number) {
@@ -100,7 +100,7 @@ function measureSoon($: EngineInterface) {
 }
 
 // ─── Codex / Gemini: poll their status file every second ────────────────
-const helperRev = atom({ plugin: 'powershell-mode', key: 'helperRev' } as const, 0, { shape: 'helper-1' })
+const helperRev = atom({ plugin: 'enhanced-session-info', key: 'helperRev' } as const, 0, { shape: 'helper-1' })
 let helperPoll: Timer | undefined
 let polling = false
 function startHelperPoll($: EngineInterface) {

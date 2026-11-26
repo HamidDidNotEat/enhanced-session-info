@@ -1,7 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 
 const PANE = {
-  plugin: 'powershell-mode',
+  plugin: 'enhanced-session-info',
   component: 'Pane',
   requestId: 'ps-activity',
   props: { title: 'PS> Activity', isFocused: false, bodyColumns: 70, placement: 'dock', scroll: { offset: 0, bodyRows: 60 }, view: {} },

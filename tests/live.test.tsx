@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-const TICK = { plugin: 'powershell-mode', key: 'tick' } as const
+const TICK = { plugin: 'enhanced-session-info', key: 'tick' } as const
 
 test('the pane ticks every second while Claude works, then slows down', async ($, on) => {
   const clock = mock.clock(on)

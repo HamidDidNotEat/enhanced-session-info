@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
 const PANE = {
-  plugin: 'powershell-mode',
+  plugin: 'enhanced-session-info',
   component: 'Pane',
   requestId: 'ps-activity',
   props: { title: 'PS> Activity', isFocused: false, bodyColumns: 60, placement: 'dock', scroll: { offset: 0, bodyRows: 40 }, view: {} },
@@ -39,7 +39,7 @@ test('a reply is redrawn in the chosen color, with its formatting', async ($, on
     await pane.unmount()
 
     const ui = await $.ui.mount({
-      plugin: 'powershell-mode', surface, component: 'AssistantMessage',
+      plugin: 'enhanced-session-info', surface, component: 'AssistantMessage',
       props: { text: REPLY, isFirstOfReply: true },
     })
     const bold = await ui.find({ type: 'Text', text: /^bold$/ })
@@ -78,7 +78,7 @@ test('odd markdown still draws (empty or unclosed code, lone pipes, deep lists)'
     '```python', 'print("never closed")',
   ].join('\n')
   const ui = await $.ui.mount({
-    plugin: 'powershell-mode', surface: 'desktop', component: 'AssistantMessage',
+    plugin: 'enhanced-session-info', surface: 'desktop', component: 'AssistantMessage',
     props: { text: ODD, isFirstOfReply: true },
   })
   expect(await ui.find({ type: 'Text', text: /ENGINE FALLBACK/ })).toBeUndefined()
@@ -96,7 +96,7 @@ test('white keeps the app\'s own drawing, and the terminal is untouched', async 
   })
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({
-      plugin: 'powershell-mode', surface, component: 'AssistantMessage',
+      plugin: 'enhanced-session-info', surface, component: 'AssistantMessage',
       props: { text: 'hello **world**', isFirstOfReply: true },
     })
     expect((await ui.find({ type: 'Text' }))?.text).toBe('engine')

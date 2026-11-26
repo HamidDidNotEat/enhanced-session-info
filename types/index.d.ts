@@ -62,7 +62,7 @@ export type OutSplit = {
 
 declare module 'claude-code' {
   interface PluginState {
-    'powershell-mode': {
+    'enhanced-session-info': {
       feed: Shaped<FeedNode[]>
       turn: Shaped<TurnInfo | null>
       usage: Shaped<UsageInfo | null>

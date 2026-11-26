@@ -1,4 +1,4 @@
-# powershell-mode
+# enhanced-session-info
 
 A Claude Code mod that makes the Claude desktop app look like a console (black background, light text) and fills the empty space on the right with a live **PS> Activity** pane.
 
@@ -14,12 +14,10 @@ A Claude Code mod that makes the Claude desktop app look like a console (black b
 
 ## Install
 
-Replace `<owner>` with the GitHub account this repository lives under (it's in the address bar).
-
 At the prompt of a Claude Code terminal session:
 
 ```
-/plugin install powershell-mode --marketplace <owner>/powershell-mode
+/plugin install enhanced-session-info --marketplace HamidDidNotEat/enhanced-session-info
 ```
 
 Answer `y` to add the marketplace, then pick a scope (the user scope makes it load in every session).
@@ -27,10 +25,10 @@ Answer `y` to add the marketplace, then pick a scope (the user scope makes it lo
 From a shell:
 
 ```
-claude plugin install powershell-mode --marketplace <owner>/powershell-mode
+claude plugin install enhanced-session-info --marketplace HamidDidNotEat/enhanced-session-info
 ```
 
-In the desktop app, where `/plugin` does not run: click **+** next to the prompt box, then **Plugins**, **Add marketplace** with `<owner>/powershell-mode`, then **Add plugin**.
+In the desktop app, where `/plugin` does not run: click **+** next to the prompt box, then **Plugins**, **Add marketplace** with `HamidDidNotEat/enhanced-session-info`, then **Add plugin**.
 
 A mod installed at the user scope loads in the desktop app's Code sessions too. Already-open sessions pick it up after `/reload-plugins` or an app restart.
 

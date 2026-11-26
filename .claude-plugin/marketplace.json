@@ -1,10 +1,10 @@
 {
-  "name": "powershell-mode",
-  "owner": { "name": "powershell-mode" },
+  "name": "enhanced-session-info",
+  "owner": { "name": "enhanced-session-info" },
   "description": "A console-style look and live activity pane for the Claude desktop app",
   "plugins": [
     {
-      "name": "powershell-mode",
+      "name": "enhanced-session-info",
       "source": "./",
       "description": "Console-black look and a live activity pane for the Claude desktop app: run tree, tokens and limits, Codex/Gemini helpers"
     }

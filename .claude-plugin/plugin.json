@@ -1,5 +1,5 @@
 {
-  "name": "powershell-mode",
+  "name": "enhanced-session-info",
   "version": "0.1.0",
   "description": "Console-black look and a live activity pane for the Claude desktop app: run tree, tokens and limits, Codex/Gemini helpers",
   "license": "MIT",
