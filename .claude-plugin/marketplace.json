@@ -1,0 +1,12 @@
+{
+  "name": "powershell-mode",
+  "owner": { "name": "powershell-mode" },
+  "description": "A console-style look and live activity pane for the Claude desktop app",
+  "plugins": [
+    {
+      "name": "powershell-mode",
+      "source": "./",
+      "description": "Console-black look and a live activity pane for the Claude desktop app: run tree, tokens and limits, Codex/Gemini helpers"
+    }
+  ]
+}

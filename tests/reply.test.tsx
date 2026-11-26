@@ -1,0 +1,105 @@
+import { expect, test } from 'claude-code/testing'
+
+const PANE = {
+  plugin: 'powershell-mode',
+  component: 'Pane',
+  requestId: 'ps-activity',
+  props: { title: 'PS> Activity', isFocused: false, bodyColumns: 60, placement: 'dock', scroll: { offset: 0, bodyRows: 40 }, view: {} },
+} as const
+
+const REPLY = `# Title here
+
+Some **bold** and \`code\` and *italic* text with a [link](https://example.com).
+
+- first item
+- second item
+  1. nested
+
+| Col A | Col B |
+|---|---|
+| 1 | two |
+
+\`\`\`ts
+const x = 1
+\`\`\`
+
+> a quote
+
+---
+`
+
+test('a reply is redrawn in the chosen color, with its formatting', async ($, on) => {
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.panes', () => ({ value: [] }))
+  on('store.set', () => ({ value: undefined }))
+
+  for (const surface of ['desktop'] as const) {
+    const pane = await $.ui.mount({ ...PANE, surface })
+    await pane.press({ key: 'color-Green' })
+    await pane.unmount()
+
+    const ui = await $.ui.mount({
+      plugin: 'powershell-mode', surface, component: 'AssistantMessage',
+      props: { text: REPLY, isFirstOfReply: true },
+    })
+    const bold = await ui.find({ type: 'Text', text: /^bold$/ })
+    expect(bold?.text).toBe('bold')
+    const row = await ui.find({ type: 'Text', text: /Col A/ })
+    expect(row?.text).toContain('│')
+    const item = await ui.find({ type: 'Text', text: /second item/ })
+    expect(item?.text).toContain('•')
+    await ui.unmount()
+  }
+})
+
+test('odd markdown still draws (empty or unclosed code, lone pipes, deep lists)', async ($, on) => {
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.panes', () => ({ value: [] }))
+  on('store.set', () => ({ value: undefined }))
+  // anything that reaches the engine's own drawing is a refusal of ours
+  on('ui.render', ($, e) => {
+    const { Text } = $.ui.resolve(e)
+    return <Text>ENGINE FALLBACK</Text>
+  })
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await pane.press({ key: 'color-Cyan' })
+  await pane.unmount()
+
+  const ODD = [
+    '```', '```', // empty code block
+    '|', '| only one cell |', '|---|',
+    '- a', '  - b', '    - c', '      - d',
+    '1) first', '10. tenth',
+    '# H1', '###### H6', '#nothashtag',
+    '**unclosed bold and `unclosed code',
+    '> quote with **bold**',
+    '***', '___',
+    'line with a [link](https://example.com) and *it*',
+    '```python', 'print("never closed")',
+  ].join('\n')
+  const ui = await $.ui.mount({
+    plugin: 'powershell-mode', surface: 'desktop', component: 'AssistantMessage',
+    props: { text: ODD, isFirstOfReply: true },
+  })
+  expect(await ui.find({ type: 'Text', text: /ENGINE FALLBACK/ })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /tenth/ }))?.text).toContain('10.')
+  // not a heading: it joins the next line into one paragraph, as markdown does
+  expect((await ui.find({ type: 'Text', text: /#nothashtag/ }))?.text).toBe('#nothashtag **unclosed bold and `unclosed code')
+  expect((await ui.find({ type: 'Text', text: /^ +◦ d$/ }))?.text).toBeDefined()
+  await ui.unmount()
+})
+
+test('white keeps the app\'s own drawing, and the terminal is untouched', async ($, on) => {
+  on('ui.render', ($, e) => {
+    const { Text } = $.ui.resolve(e)
+    return <Text>engine</Text>
+  })
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({
+      plugin: 'powershell-mode', surface, component: 'AssistantMessage',
+      props: { text: 'hello **world**', isFirstOfReply: true },
+    })
+    expect((await ui.find({ type: 'Text' }))?.text).toBe('engine')
+    await ui.unmount()
+  }
+})
