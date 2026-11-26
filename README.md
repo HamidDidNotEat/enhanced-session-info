@@ -77,3 +77,7 @@ claude plugin test .
 
 - The OpenAI and Google Gemini marks come from [Simple Icons](https://simpleicons.org) (CC0); the marks are trademarks of their owners and only label which tool is working.
 - `hooks/make-colors.js` is Claude Code's theme helper for mods, included unchanged.
+
+## License
+
+The code in this repository is under the [MIT License](LICENSE), except `hooks/make-colors.js` and `hooks/make-colors.d.ts`: those are Claude Code's theme helper for mods, included unchanged, and stay under Anthropic's terms for Claude Code. The OpenAI and Google Gemini marks remain trademarks of their owners.
