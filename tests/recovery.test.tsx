@@ -102,3 +102,22 @@ test('an odd status file hides only the Helpers box, the pane still draws', asyn
   expect(await ui.find({ type: 'Text', text: /could not draw/ })).toBeUndefined()
   await ui.unmount()
 })
+
+test('/activity minimal draws only the header; show all brings the rest back', async ($, on) => {
+  engine(on, { panes: () => listed({}), surfaces: () => ['desktop'], opened: () => {} })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: false })
+  const run = async (args: string) => ((await $.command.run({ command: 'activity', args } as never)) as { text: string }).text
+  expect(await run('minimal')).toContain('Showing the header only')
+  let ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /Windows PowerShell · Claude/ }))?.text).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Text color:/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /Tokens: measuring|Context/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /PS C:\Claude> _/ })).toBeUndefined()
+  await ui.unmount()
+  expect(await run('show tokens')).toContain('Showing: tokens.')
+  expect(await run('hide nonsense')).toContain('Unknown section')
+  expect(await run('show all')).toContain('hidden sections: none')
+  ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /Text color:/ }))?.text).toBeDefined()
+  await ui.unmount()
+})

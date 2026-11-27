@@ -78,6 +78,12 @@ const split = atom({ plugin: 'enhanced-session-info', key: 'split' } as const, Z
 // ─── Live redraw: a tick the pane reads, bumped every second while Claude
 // works and every 30 s when idle (for the "resets in" countdowns).
 const tick = atom({ plugin: 'enhanced-session-info', key: 'tick' } as const, 0, { shape: 'tick-1' })
+
+// Sections the person hid with /activity hide <section> (kept for the session)
+const SECTIONS = ['colors', 'helpers', 'tokens', 'feed'] as const
+const hidden = atom({ plugin: 'enhanced-session-info', key: 'hidden' } as const, [] as string[], { shape: 'hidden-1' })
+// How many of the newest log rows to draw (0 = all), set with /activity feed <n|all>
+const feedMax = atom({ plugin: 'enhanced-session-info', key: 'feedMax' } as const, 0, { shape: 'feedmax-1' })
 let ticker: Timer | undefined
 let tickerMs = 0
 function runTicker($: EngineInterface, ms: number) {
@@ -272,8 +278,24 @@ const clip = (s: unknown, n: number) => {
   return one.length > n ? one.slice(0, n - 1) + '…' : one
 }
 
+// Each row needs its own id (it is the row's key when drawn): a step the API
+// retries comes again with the same turn and index, so a repeated id gets a suffix.
 const push = ($: EngineInterface, node: FeedNode) =>
-  update($, feed, list => [...list, node].slice(-MAX_NODES))
+  update($, feed, list => {
+    let id = node.id
+    for (let n = 2; list.some(x => x.id === id); n++) id = `${node.id}~${n}`
+    return [...list, { ...node, id }].slice(-MAX_NODES)
+  })
+
+// Drawing guard: rows with the same id (from an older version) are drawn with distinct keys
+function uniqueKeys(list: FeedNode[]): { node: FeedNode; key: string }[] {
+  const seen = new Map<string, number>()
+  return list.map(node => {
+    const n = (seen.get(node.id) ?? 0) + 1
+    seen.set(node.id, n)
+    return { node, key: n === 1 ? node.id : `${node.id}~dup${n}` }
+  })
+}
 const patch = ($: EngineInterface, id: string, fields: Partial<FeedNode>) =>
   update($, feed, list => list.map(n => (n.id === id ? { ...n, ...fields } : n)))
 
@@ -368,7 +390,40 @@ export const register: Register = on => {
   })
 
   // /activity: (re)open the pane, and say what the mod sees, to check a session where it stays blank
-  on('command.run', { command: 'activity' }, async $ => {
+  on('command.run', { command: 'activity' }, async ($, e) => {
+    // section switches: minimal | hide <section> | show <section> | show all
+    const [verb, what] = String(e.args ?? '').trim().toLowerCase().split(/\s+/)
+    let note = ''
+    if (verb === 'minimal') {
+      await update($, hidden, () => [...SECTIONS])
+      note = 'Showing the header only. /activity show all brings everything back.'
+    } else if ((verb === 'hide' || verb === 'show') && what) {
+      const names = what === 'all' ? [...SECTIONS] : SECTIONS.filter(s => s === what)
+      if (names.length === 0) note = `Unknown section "${what}". Sections: ${SECTIONS.join(', ')}.`
+      else {
+        await update($, hidden, h => (verb === 'hide' ? [...new Set([...h, ...names])] : h.filter(x => !names.includes(x as never))))
+        note = `${verb === 'hide' ? 'Hidden' : 'Showing'}: ${names.join(', ')}.`
+      }
+    } else if (verb === 'feed' && what) {
+      const n = what === 'all' ? 0 : Math.max(1, Math.floor(Number(what)))
+      if (Number.isNaN(n)) note = 'Use /activity feed <number> or /activity feed all.'
+      else {
+        await update($, feedMax, () => n)
+        note = n === 0 ? 'Log: all rows.' : `Log: the newest ${n} rows.`
+      }
+    } else if (verb === 'dump') {
+      // the log's rows, as the pane gets them, to a file in the temp folder (for debugging a blank pane)
+      const tmp = (await $.env.get('TEMP')) ?? (await $.env.get('TMPDIR')) ?? '.'
+      const path = `${tmp}\\enhanced-session-info-feed.json`
+      try {
+        await $.fs.write(path, JSON.stringify(await read($, feed), null, 1))
+        note = `Log rows saved to ${path}`
+      } catch (err) {
+        note = `Could not save the log rows (${String((err as Error)?.message ?? err).slice(0, 120)})`
+      }
+    } else if (verb) {
+      note = `Unknown option "${verb}". Try: /activity minimal, /activity hide <${SECTIONS.join('|')}>, /activity show all, /activity feed <n|all>, /activity dump.`
+    }
     if (!live && (await hasSurface($))) goLive($)
     let opened = 'reopened'
     try {
@@ -387,8 +442,15 @@ export const register: Register = on => {
       `drawn: ${renderCount} times, last ${ago}${lastRenderAt ? ` (${lastRenderMs} ms)` : ''}`,
       `last drawing error: ${lastRenderError || 'none'}`,
       `helpers status file: ${status ? 'read' : 'not found (the Helpers box stays hidden)'}`,
+      `hidden sections: ${(await read($, hidden)).join(', ') || 'none'}`,
+      await (async () => {
+        const rows = await read($, feed)
+        const dups = rows.length - new Set(rows.map(r => r.id)).size
+        const chars = rows.reduce((a, r) => a + r.label.length + (r.detail?.length ?? 0), 0)
+        return `feed: ${rows.length} rows, ${dups} repeated ids, ${chars} characters`
+      })(),
     ]
-    return { text: lines.join('\n') }
+    return { text: (note ? note + '\n' : '') + lines.join('\n') }
   })
 
   // A new turn: the root of the tree
@@ -569,6 +631,9 @@ export const register: Register = on => {
     const x = await read($, extra)
     const toolCounts = mergeToolCounts(x.toolCounts) // counts kept before the short names merge in
     const opened = await read($, open)
+    const hiddenNow = await read($, hidden)
+    const off = (s: string) => hiddenNow.includes(s)
+    const maxRows = await read($, feedMax)
     const isOpen = (k: string) => opened.includes(k)
     const toggle = (k: string) => update($, open, o => (o.includes(k) ? o.filter(v => v !== k) : [...o, k]))
     // a section header that folds out
@@ -613,7 +678,7 @@ export const register: Register = on => {
               ? 'Waiting for the first prompt…'
               : `${running ? `● running ${fmtDur(secs)}` : `○ idle · last turn ${fmtDur(secs)}`} · ${t.steps} steps · ${t.tools} tools · ${fmt(t.outTokens)} tok out`}
           </Text>
-          <Box flexDirection="row" flexWrap="wrap" alignItems="center" gap={1} marginTop={1}>
+          {!off('colors') && <Box flexDirection="row" flexWrap="wrap" alignItems="center" gap={1} marginTop={1}>
             <Text mono dimColor>Text color:</Text>
             {TEXT_COLORS.map((c, i) => (
               <Button
@@ -624,14 +689,14 @@ export const register: Register = on => {
                 <Text mono color={c.primary} bold={i === tc}>{i === tc ? `● ${c.name}` : c.name}</Text>
               </Button>
             ))}
-          </Box>
+          </Box>}
         </Box>
 
         {/* ── Codex / Gemini ── */}
-        {delegationsBox(els as never, fg, currentStatus())}
+        {!off('helpers') && delegationsBox(els as never, fg, currentStatus())}
 
         {/* ── Tokens ── */}
-        <Box flexDirection="column" borderStyle="round" borderColor="#3a3a3a" paddingX={1}>
+        {!off('tokens') && <Box flexDirection="column" borderStyle="round" borderColor="#3a3a3a" paddingX={1}>
           {u === null ? (
             <Text mono dimColor>Tokens: measuring…</Text>
           ) : (
@@ -751,28 +816,29 @@ export const register: Register = on => {
               )}
             </Box>
           )}
-        </Box>
+        </Box>}
 
-        {list.length === 0 && <Text mono dimColor>PS C:\Claude&gt; _</Text>}
+        {!off('feed') && list.length === 0 && <Text mono dimColor>PS C:\Claude&gt; _</Text>}
 
-        <Box flexDirection="column">
-          {newestFirst(list).map(n => {
+        {!off('feed') && <Box flexDirection="column">
+          {uniqueKeys(newestFirst(maxRows > 0 ? list.slice(-maxRows) : list)).map(({ node: n, key }) => {
             const indent = n.depth === 0 ? '' : '  '.repeat(n.depth - 1) + '├─ '
             const status = n.kind === 'prompt' || n.kind === 'done' ? '' : n.isDone ? (n.isError ? ' ✗' : ' ✓') : ' …'
             return (
-              <Box key={n.id} flexDirection="column" marginTop={n.kind === 'prompt' ? 1 : 0}>
+              <Box key={key} flexDirection="column" marginTop={n.kind === 'prompt' ? 1 : 0}>
                 <Text mono color={color(n)} bold={n.kind === 'prompt'}>
                   {indent}{icon[n.kind]} {n.kind === 'prompt' ? `C:\\Claude> ${n.label}` : n.label}{status}
                 </Text>
                 {n.detail !== undefined && n.detail !== '' && (
                   <Text mono dimColor italic={n.kind === 'think'} size="footnote">
-                    {'  '.repeat(Math.max(1, n.depth + 1))}{n.kind === 'think' ? n.detail : clip(n.detail, 220)}
+                    {/* one line, like every other row: line breaks in thinking text kept the app from painting the pane */}
+                    {'  '.repeat(Math.max(1, n.depth + 1))}{n.kind === 'think' ? `…${clip(n.detail.slice(-400), 400)}` : clip(n.detail, 220)}
                   </Text>
                 )}
               </Box>
             )
           })}
-        </Box>
+        </Box>}
       </Box>
     )
     }

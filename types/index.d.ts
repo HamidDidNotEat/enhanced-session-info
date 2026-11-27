@@ -72,6 +72,8 @@ declare module 'claude-code' {
       extra: Shaped<Extra>
       open: Shaped<string[]>
       helperRev: Shaped<number>
+      hidden: Shaped<string[]>
+      feedMax: Shaped<number>
     }
   }
 }

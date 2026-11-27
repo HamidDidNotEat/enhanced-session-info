@@ -104,3 +104,51 @@ test('the desktop (SDK mode, window attached later) gets the pane and the poll',
   expect(opened).toBeGreaterThan(0)
   expect(reads).toBeGreaterThan(0) // the poll reads the helpers file
 })
+
+test('a repeated id (a retried step) still gives every row its own key', async ($, on) => {
+  engine(on)
+  on('command.run', () => ({ text: '' }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: false })
+  await $.turn.start({ text: 'retry prompt', turnId: 'm1' })
+  await loose($).tool.call({ tool: 'Bash', command: 'first try', tool_use_id: 'same-id' })
+  await loose($).tool.call({ tool: 'Bash', command: 'second try', tool_use_id: 'same-id' })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /first try/ }))?.text).toBeDefined()
+  expect((await ui.find({ type: 'Text', text: /second try/ }))?.text).toBeDefined()
+  await ui.unmount()
+  const r = (await $.command.run({ command: 'activity', args: '' } as never)) as { text: string }
+  expect(r.text).toMatch(/feed: \d+ rows, 0 repeated ids/)
+})
+
+test('/activity feed 1 draws only the newest row; dump saves the rows', async ($, on) => {
+  engine(on)
+  let saved = ''
+  on('fs.write', (_, e) => { saved = String((e as { text?: string }).text ?? ''); return { value: undefined } })
+  on('command.run', () => ({ text: '' }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: false })
+  await $.turn.start({ text: 'older prompt', turnId: 'm1' })
+  await $.turn.start({ text: 'newest prompt', turnId: 'm2' })
+  const run = async (args: string) => ((await $.command.run({ command: 'activity', args } as never)) as { text: string }).text
+  expect(await run('feed 1')).toContain('the newest 1 rows')
+  let ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /newest prompt/ }))?.text).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /older prompt/ })).toBeUndefined()
+  await ui.unmount()
+  expect(await run('feed all')).toContain('all rows')
+  ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /older prompt/ }))?.text).toBeDefined()
+  await ui.unmount()
+  expect(await run('dump')).toContain('enhanced-session-info-feed.json')
+  expect(saved).toContain('newest prompt')
+})
+
+test('every row of the log is drawn on one line, thinking text included', async ($, on) => {
+  engine(on)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: false })
+  await $.turn.start({ text: 'a prompt\nover two lines', turnId: 'm1' })
+  await loose($).tool.call({ tool: 'Bash', command: 'echo a\necho b' })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const texts = await ui.findAll({ type: 'Text' })
+  expect(texts.filter(t => t.text.includes('\n')).map(t => t.text)).toEqual([])
+  await ui.unmount()
+})

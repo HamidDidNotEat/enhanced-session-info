@@ -12,6 +12,13 @@ A Claude Code mod that makes the Claude desktop app look like a console (black b
   - a live **run tree**, newest first: each prompt with its thinking, writing, tool calls and subagents, ✓ / ✗ as they finish.
 - **Helpers box** (optional): shows Codex and Gemini sub-tasks live (task, current step, tokens, quota left, today's use) if your own delegation scripts keep a status file. Hidden otherwise. See below.
 
+## The /activity command
+
+- `/activity` reopens the pane and says what the mod sees (window attached, pane state, how often it drew, the last drawing error).
+- `/activity minimal` shows only the header; `/activity hide <colors|helpers|tokens|feed>` and `/activity show <section|all>` pick the sections.
+- `/activity feed 50` draws only the newest 50 rows of the run tree; `/activity feed all` draws them all.
+- `/activity dump` saves the run tree's rows to `enhanced-session-info-feed.json` in your temp folder, to look at when a pane stays blank.
+
 ## Install
 
 At the prompt of a Claude Code terminal session:
