@@ -81,7 +81,7 @@ test('/clear empties the pane but keeps the text color', async ($, on) => {
   await ui.unmount()
 })
 
-test('a script run (claude -p) opens no pane and starts no timers', async ($, on) => {
+test('a script run (claude -p) opens no pane and reads no status file', async ($, on) => {
   let opened = 0
   let reads = 0
   const clock = engine(on, () => { opened++ }, () => { reads++ })

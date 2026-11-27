@@ -197,14 +197,38 @@ const clock = (t: number) => {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
 }
 
-// Open the pane only when it is not already open (a second open redraws it)
-async function ensurePane($: EngineInterface) {
+// Open the pane when it is gone or waits undrawn. A second open of a pane that
+// is up and drawing redraws it (a flicker), so that only happens when forced.
+async function ensurePane($: EngineInterface, force = false) {
   try {
-    const open = (await $.ui.panes()).some(p => p.id === PANE)
-    if (!open) await $.ui.open({ id: PANE, title: 'PS> Activity' })
+    const pane = (await $.ui.panes()).find(p => p.id === PANE)
+    if (!pane || !pane.isPlaced || force) await $.ui.open({ id: PANE, title: 'PS> Activity' })
   } catch {
-    // no surface yet: session.attach tries again
+    // no surface yet: session.attach or the surface watch tries again
   }
+}
+
+// ─── Drawing health ──────────────────────────────────────────────────────
+// A pane can be listed by the engine and never drawn (seen in a resumed
+// session): the app then shows "has not drawn in this pane". So the mod counts
+// its draws, and a pane still undrawn a few seconds after the window connects
+// is opened again, once.
+let renderCount = 0
+let lastRenderAt = 0
+let lastRenderMs = 0
+let lastRenderError = ''
+let drawCheck: Timer | undefined
+function checkDrawnSoon($: EngineInterface) {
+  drawCheck?.cancel()
+  const before = renderCount
+  drawCheck = $.clock.after(3000, () => {
+    if (renderCount !== before) return
+    void (async () => {
+      const pane = (await $.ui.panes()).find(p => p.id === PANE)
+      // reopen a pane that is gone, waiting, or shown but blank; leave a background tab alone
+      if (!pane || !pane.isPlaced || pane.isShown) await ensurePane($, true)
+    })().catch(() => {})
+  })
 }
 
 // Newest turn on top; inside a turn, its prompt stays as the header and the
@@ -243,8 +267,8 @@ const resetIn = (iso?: string) => {
 }
 
 const MAX_NODES = 300
-const clip = (s: string, n: number) => {
-  const one = s.replace(/\s+/g, ' ').trim()
+const clip = (s: unknown, n: number) => {
+  const one = String(s ?? '').replace(/\s+/g, ' ').trim()
   return one.length > n ? one.slice(0, n - 1) + '…' : one
 }
 
@@ -284,10 +308,23 @@ async function hasSurface($: EngineInterface): Promise<boolean> {
 function goLive($: EngineInterface) {
   if (live) return
   live = true
+  surfaceWatch?.cancel()
   void ensurePane($)
+  checkDrawnSoon($)
   void measure($).catch(() => {})
   runTicker($, 30_000)
   startHelperPoll($)
+}
+
+// Should no attach event come, a light check every 2 s starts the live work
+// once a window is there (a script run never gets one; it just keeps checking).
+let surfaceWatch: Timer | undefined
+function watchForSurface($: EngineInterface) {
+  surfaceWatch?.cancel()
+  surfaceWatch = $.clock.every(2000, () => {
+    if (live) { surfaceWatch?.cancel(); return }
+    void hasSurface($).then(has => { if (has) goLive($) }).catch(() => {})
+  })
 }
 
 export const register: Register = on => {
@@ -299,6 +336,7 @@ export const register: Register = on => {
 
     await $.command.register({ name: 'activity', description: 'Open the live Claude activity pane' })
     if (e.isInteractive || e.surface !== null || (await hasSurface($))) goLive($)
+    else watchForSurface($)
     return next(e)
   })
 
@@ -319,6 +357,7 @@ export const register: Register = on => {
   on('session.attach', async ($, e, next) => {
     goLive($) // the first window to attach starts the live work
     void ensurePane($)
+    checkDrawnSoon($)
     return next(e)
   })
 
@@ -328,9 +367,28 @@ export const register: Register = on => {
     return next(e)
   })
 
+  // /activity: (re)open the pane, and say what the mod sees, to check a session where it stays blank
   on('command.run', { command: 'activity' }, async $ => {
-    await $.ui.open({ id: PANE, title: 'PS> Activity' })
-    return { text: 'Activity pane opened.' }
+    if (!live && (await hasSurface($))) goLive($)
+    let opened = 'reopened'
+    try {
+      await $.ui.open({ id: PANE, title: 'PS> Activity' })
+    } catch (err) {
+      opened = `could not open (${String((err as Error)?.message ?? err).slice(0, 120)})`
+    }
+    const surfaces = await $.session.surfaces().catch(() => [] as const)
+    const pane = (await $.ui.panes().catch(() => [])).find(p => p.id === PANE)
+    const status = currentStatus()
+    const ago = lastRenderAt === 0 ? 'never' : `${Math.round((Date.now() - lastRenderAt) / 1000)} s ago`
+    const lines = [
+      `Activity pane ${opened}.`,
+      `live: ${live ? 'yes' : 'no'} · windows attached: ${surfaces.length ? surfaces.join(', ') : 'none'}`,
+      `pane: ${pane ? `${pane.isPlaced ? 'placed' : 'waiting'}, ${pane.isShown ? 'shown' : 'in a background tab'}` : 'not listed'}`,
+      `drawn: ${renderCount} times, last ${ago}${lastRenderAt ? ` (${lastRenderMs} ms)` : ''}`,
+      `last drawing error: ${lastRenderError || 'none'}`,
+      `helpers status file: ${status ? 'read' : 'not found (the Helpers box stays hidden)'}`,
+    ]
+    return { text: lines.join('\n') }
   })
 
   // A new turn: the root of the tree
@@ -494,6 +552,9 @@ export const register: Register = on => {
   // ─── Drawing ───────────────────────────────────────────────────────────
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const els = $.ui.resolve(e)
+    const started = Date.now()
+    // The pane's whole drawing, run below so that a failure in it is shown instead of a blank pane
+    const drawPane = async () => {
     const { Box, Text, Button } = els
     const Svg = 'Svg' in els ? els.Svg : undefined
     const canSvg = Svg !== undefined
@@ -714,5 +775,28 @@ export const register: Register = on => {
         </Box>
       </Box>
     )
+    }
+
+    try {
+      const tree = await drawPane()
+      renderCount++
+      lastRenderAt = Date.now()
+      lastRenderMs = lastRenderAt - started
+      lastRenderError = ''
+      return tree
+    } catch (err) {
+      // never leave the pane blank: say what failed
+      lastRenderError = String((err as Error)?.message ?? err).replace(/\s+/g, ' ').slice(0, 300)
+      renderCount++
+      lastRenderAt = Date.now()
+      const { Box, Text } = els
+      return (
+        <Box flexDirection="column" paddingX={1} gap={1}>
+          <Text mono bold color="#f9f1a5">Windows PowerShell · Claude</Text>
+          <Text mono color="#e74856">The activity pane could not draw: {lastRenderError}</Text>
+          <Text mono dimColor>Type /activity to retry. Its reply says what the mod sees.</Text>
+        </Box>
+      )
+    }
   })
 }

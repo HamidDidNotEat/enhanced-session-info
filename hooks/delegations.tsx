@@ -99,8 +99,8 @@ export const anyActive = (s: Status | null) => liveRuns(s?.codex).length + liveR
 // ─── Formatting ──────────────────────────────────────────────────────────
 const k = (n?: number | null) =>
   n === undefined || n === null ? '…' : n >= 1_000_000 ? `${(n / 1e6).toFixed(2)}M` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n)
-const clip = (s: string, n: number) => {
-  const one = s.replace(/\s+/g, ' ').trim()
+const clip = (s: unknown, n: number) => {
+  const one = String(s ?? '').replace(/\s+/g, ' ').trim()
   return one.length > n ? one.slice(0, n - 1) + '…' : one
 }
 const ago = (iso?: string) => {
@@ -233,6 +233,16 @@ function toolBlock(
 }
 
 export function delegationsBox(els: Els, fg: string, s: Status | null): RenderElement | null {
+  try {
+    return helpersBox(els, fg, s)
+  } catch (err) {
+    // a status file shaped in a way this code doesn't expect hides the box, not the pane
+    const { Text } = els
+    return <Text mono dimColor>Helpers: the status file couldn't be read ({clip((err as Error)?.message ?? err, 80)})</Text>
+  }
+}
+
+function helpersBox(els: Els, fg: string, s: Status | null): RenderElement | null {
   if (!s || (!s.codex && !s.gemini)) return null
   const { Box, Text } = els
   const active = anyActive(s)
