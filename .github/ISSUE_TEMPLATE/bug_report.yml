@@ -1,0 +1,31 @@
+name: Something doesn't work
+description: The pane stays blank, a figure looks wrong, the colors are off
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens
+      description: What you did, what you saw, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: activity
+    attributes:
+      label: What /activity answers
+      description: Type /activity in the session where it goes wrong and paste the answer. It says how the pane is doing, not what you wrote.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: System and Claude Code version
+      placeholder: Windows 11, Claude Code 2.1.358
+    validations:
+      required: true
+  - type: textarea
+    id: more
+    attributes:
+      label: A screenshot, or the file from /activity dump
+      description: "Optional. Look through it first: both can show your prompts, file names and commands, and issues here are public."

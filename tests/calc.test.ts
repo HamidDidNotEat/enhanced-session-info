@@ -56,7 +56,7 @@ test('the pace restarts after a reset, and waits for 5 minutes of data', async (
 test('MCP tool names are shortened, even when the server name has underscores', async () => {
   expect(shortTool('mcp__ccd_turn__update_plan')).toBe('mcp:update_plan')
   expect(shortTool('mcp__claude-in-chrome__computer')).toBe('mcp:computer')
-  expect(shortTool('mcp__1a59c906-04da-521d-bda7-7f71b9f9e01c__batch')).toBe('mcp:batch')
+  expect(shortTool('mcp__00000000-1111-2222-3333-444444444444__batch')).toBe('mcp:batch')
   expect(shortTool('Bash')).toBe('Bash')
   // counts kept under the old long names merge with the new short ones
   expect(mergeToolCounts([

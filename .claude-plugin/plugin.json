@@ -1,7 +1,18 @@
 {
   "name": "enhanced-session-info",
   "version": "0.2.0",
-  "description": "Console-black look and a live activity pane for the Claude desktop app: run tree, tokens and limits, Codex/Gemini helpers",
+  "description": "See what Claude is doing, live: a console-black look and an activity pane for the Claude desktop app, with steps, tokens, limits, context and cost",
+  "homepage": "https://github.com/HamidDidNotEat/enhanced-session-info#readme",
+  "repository": "https://github.com/HamidDidNotEat/enhanced-session-info",
   "license": "MIT",
+  "keywords": [
+    "claude-code",
+    "claude-desktop",
+    "mod",
+    "activity",
+    "tokens",
+    "usage",
+    "dark-theme"
+  ],
   "types": "./types/index.d.ts"
 }

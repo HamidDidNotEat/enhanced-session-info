@@ -1,12 +1,26 @@
 {
   "name": "enhanced-session-info",
-  "owner": { "name": "enhanced-session-info" },
-  "description": "A console-style look and live activity pane for the Claude desktop app",
+  "owner": {
+    "name": "enhanced-session-info"
+  },
+  "description": "A console-black look and a live activity pane for the Claude desktop app",
   "plugins": [
     {
       "name": "enhanced-session-info",
       "source": "./",
-      "description": "Console-black look and a live activity pane for the Claude desktop app: run tree, tokens and limits, Codex/Gemini helpers"
+      "description": "See what Claude is doing, live: a console-black look and an activity pane for the Claude desktop app, with steps, tokens, limits, context and cost",
+      "homepage": "https://github.com/HamidDidNotEat/enhanced-session-info#readme",
+      "license": "MIT",
+      "category": "productivity",
+      "keywords": [
+        "claude-code",
+        "claude-desktop",
+        "mod",
+        "activity",
+        "tokens",
+        "usage",
+        "dark-theme"
+      ]
     }
   ]
 }
