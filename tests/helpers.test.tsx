@@ -1,4 +1,4 @@
-import { expect, mock, test } from 'claude-code/testing'
+import { expect, mock, test, type TestBody } from 'claude-code/testing'
 
 const PANE = {
   plugin: 'enhanced-session-info',
@@ -87,9 +87,54 @@ test('Codex and Gemini show live from the status file, with stale runs dropped',
     expect((await ui.find({ type: 'Text', text: /last: Summarize/ }))?.text).toContain('✓ done')
     // limits and today share one line; Codex's day is today, Gemini's is an old one and counts as 0
     expect((await ui.find({ type: 'Text', text: /30-day 99% left/ }))?.text).toContain('today: 2 runs · 63.4k tok')
-    expect((await ui.find({ type: 'Text', text: /no quota figure from Google/ }))?.text).toContain('today: 0 runs · 0 tok')
+    expect((await ui.find({ type: 'Text', text: /no daily limits set/ }))?.text).toContain('today: 0 runs · 0 tok')
     await ui.unmount()
   }
+})
+
+const pacificDay = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date())
+
+async function geminiLine($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], gemini: unknown, limits: unknown) {
+  const clock = mock.clock(on)
+  mock.store(on)
+  mock.env(on, { DELEGATIONS_STATUS_FILE: 'C:\\fixture\\status.json' })
+  on('fs.read', (_, e) => {
+    if (e.path === 'C:\\fixture\\status.json') return { value: JSON.stringify({ updated: iso(0), gemini }) }
+    if (e.path === 'C:\\fixture\\limits.json') return { value: JSON.stringify(limits) }
+    throw new Error('ENOENT')
+  })
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.panes', () => ({ value: [] }))
+  on('session.surfaces', () => ({ value: ['desktop'] }) as never)
+  on('command.register', () => ({ value: { command: 'activity' } }))
+  on('theme.set', () => ({ value: { isDrawn: true, requestId: 'look' } }))
+  on('session.usage', () => ({ value: { startedAt: 0, context: { window: 1000, tokens: 10 }, rateLimits: [] } }) as never)
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: false })
+  await clock.advance(1000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const text = (await ui.find({ type: 'Text', text: /today: \d+ runs/ }))?.text
+  await ui.unmount()
+  return text
+}
+
+const LIMITS = { gemini: { 'gemini-3.1-pro-preview': { requests_per_day: 20 }, 'gemini-3.1-pro-preview-customtools': { requests_per_day: 20 }, 'gemini-3-flash-preview': { requests_per_day: 200 }, 'gemini-x': { requests_per_day: null } } }
+
+test('Gemini shows Pro and Flash requests left today from limits.json', async ($, on) => {
+  const text = await geminiLine($, on, {
+    state: 'idle', active: [],
+    today: { day: pacificDay(), runs: 2, tokens: 30000, models: { 'gemini-3-flash-preview': { runs: 2, tokens: 30000, api_calls_est: 7 } } },
+  }, LIMITS)
+  expect(text).toMatch(/^ *Pro ~20\/20 left · Flash ~193\/200 left · resets \d\d:\d\d · today: 2 runs · 30\.0k tok$/)
+})
+
+test('a run that Google stopped for quota shows it, until the Pacific day ends', async ($, on) => {
+  const text = await geminiLine($, on, {
+    state: 'idle', active: [],
+    last: { id: 'g', task: 'Big read', status: 'fail', ended: iso(-60_000), seconds: 30, preview: "QUOTA: Google's daily quota reached (HTTP 429) for auto" },
+    today: { day: pacificDay(), runs: 1, tokens: 0, models: {} },
+  }, LIMITS)
+  expect(text).toContain('Google says the quota is used up (429) · Pro ~20/20 left · Flash ~200/200 left')
 })
 
 test('no status file: no helpers box', async ($, on) => {

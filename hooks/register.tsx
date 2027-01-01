@@ -1,89 +1,102 @@
+// The mod's hooks: what each event of the session adds to the pane, and the
+// timers that keep it live. The drawing is in pane.tsx, the log's logic in feed.ts.
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register, ThemeSetArgs, Timer } from 'claude-code'
+import type { EngineInterface, Register, Timer } from 'claude-code'
 
-import type { Extra, FeedNode, OutSplit, TurnInfo, UsageInfo } from '../types'
-import { makeColors } from './make-colors.js'
+import type { Extra, FeedNode, OutSplit, TurnInfo, UsageInfo, Waiting } from '../types'
+import { appendReadings, clip, count, fmt, fmtDur, shortTool, splitOutput } from './calc.js'
+import { anyActive, checkPids, currentStatus, readStatus } from './delegations.js'
+import { addNode, closeLoop, describeTool, draftDetail, isTyped, keepTurns, pastFeed, promptLabel } from './feed.js'
+import { applyLook, mustDrawReplies, savedColor, TEXT_COLORS } from './look.js'
 import { drawMarkdown } from './markdown.js'
-import { anyActive, checkPids, currentStatus, delegationsBox, readStatus } from './delegations.js'
-import { appendReadings, burnRate, mergeToolCounts, shortTool, splitOutput } from './calc.js'
+import { drawPane, drawWidget, type View } from './pane.js'
+import { refreshTotals, type Totals } from './totals.js'
 
-// ─── Look: console black, with a choice of text color ──────────────────────
-const TEXT_COLORS = [
-  { name: 'White', primary: '#ececec', secondary: '#cccccc', muted: '#a6a6a6' },
-  { name: 'Gray', primary: '#cccccc', secondary: '#b4b4b4', muted: '#959595' },
-  { name: 'Green', primary: '#3ff23f', secondary: '#2fd02f', muted: '#25a825' },
-  { name: 'Amber', primary: '#ffb000', secondary: '#e09a00', muted: '#b98000' },
-  { name: 'Cyan', primary: '#61d6d6', secondary: '#4dbaba', muted: '#3c9c9c' },
-] as const
-
-function lookFor(i: number): { look: ThemeSetArgs; problems: string[] } {
-  const c = TEXT_COLORS[i] ?? TEXT_COLORS[0]
-  const { theme, problems } = makeColors({
-    label: `PowerShell ${c.name}`,
-    only: 'dark',
-    roles: {
-      accent: '#f9f1a5', // PS yellow (commands)
-      danger: '#e74856',
-      success: '#16c60c',
-      warning: '#f9a825',
-      pro: '#d670d6',
-    },
-    dark: {
-      gray: {
-        anchors: {
-          'surface-0': '#000000',
-          'surface-1': '#000000',
-          'surface-2': '#050505',
-          'surface-3': '#0a0a0a',
-          'text-primary': c.primary,
-          'text-secondary': c.secondary,
-          'text-muted': c.muted,
-        },
-      },
-    },
-  })
-  return { look: { colors: theme, backdrop: { color: '#000000' } }, problems }
-}
-
-// The pane's text color: kept across sessions in $.store, mirrored in state so the pane redraws.
-// The app itself always stays black with white/grey text: the theme has one grey scale for
-// every text and border (sidebar, input box, footer), so a tinted theme would tint all of them.
-const textColor = atom({ plugin: 'enhanced-session-info', key: 'textColor' } as const, 0, { shape: 'text-1' })
-
-async function applyLook($: EngineInterface) {
-  const { look, problems } = lookFor(0)
-  const unpainted = problems.find(line => line.startsWith("Desktop won't paint"))
-  if (unpainted !== undefined) $.ui.toast(unpainted)
-  await $.theme.set(look)
-}
-
-async function chooseTextColor($: EngineInterface, i: number) {
-  await update($, textColor, () => i)
-  await $.store.set('textColor', i)
-}
-
-// ─── Activity pane state ─────────────────────────────────────────────────
-const PANE = 'ps-activity'
-const feed = atom({ plugin: 'enhanced-session-info', key: 'feed' } as const, [] as FeedNode[], { shape: 'feed-1' })
+// ─── What the pane shows: values the engine keeps for the session ────────
+// Writing one redraws the pane. A new `shape` makes a value an older version
+// left start over.
+const feed = atom({ plugin: 'enhanced-session-info', key: 'feed' } as const, [] as FeedNode[], { shape: 'feed-2' })
 const turn = atom({ plugin: 'enhanced-session-info', key: 'turn' } as const, null as TurnInfo | null, { shape: 'turn-1' })
-const usage = atom({ plugin: 'enhanced-session-info', key: 'usage' } as const, null as UsageInfo | null, { shape: 'usage-2' })
+const usage = atom({ plugin: 'enhanced-session-info', key: 'usage' } as const, null as UsageInfo | null, { shape: 'usage-3' })
+const waiting = atom({ plugin: 'enhanced-session-info', key: 'waiting' } as const, null as Waiting | null, { shape: 'waiting-1' })
+const totals = atom({ plugin: 'enhanced-session-info', key: 'totals' } as const, null as Totals | null, { shape: 'totals-2' })
+
 const EXTRA0: Extra = { history: [], toolCounts: [] }
 const extra = atom({ plugin: 'enhanced-session-info', key: 'extra' } as const, EXTRA0, { shape: 'extra-1' })
-// which fold-out sections are open in the pane
-const open = atom({ plugin: 'enhanced-session-info', key: 'open' } as const, [] as string[], { shape: 'open-1' })
+
 const ZERO: OutSplit = { thinking: 0, text: 0, tools: 0, input: 0, cacheRead: 0, cacheWrite: 0, thinkingHidden: false }
-// split-2: thinking is now the output left after the visible text and tool calls
 const split = atom({ plugin: 'enhanced-session-info', key: 'split' } as const, ZERO, { shape: 'split-2' })
 
-// ─── Live redraw: a tick the pane reads, bumped every second while Claude
-// works and every 30 s when idle (for the "resets in" countdowns).
-const tick = atom({ plugin: 'enhanced-session-info', key: 'tick' } as const, 0, { shape: 'tick-1' })
-
-// Sections the person hid with /activity hide <section> (kept for the session)
-const SECTIONS = ['colors', 'helpers', 'tokens', 'feed'] as const
+// The text color picked in the pane: kept across sessions in $.store, mirrored here
+const textColor = atom({ plugin: 'enhanced-session-info', key: 'textColor' } as const, 0, { shape: 'text-1' })
+// The fold-out parts that are open
+const open = atom({ plugin: 'enhanced-session-info', key: 'open' } as const, [] as string[], { shape: 'open-1' })
+// Sections hidden with /activity hide <section>
+const SECTIONS = ['totals', 'colors', 'helpers', 'tokens', 'feed'] as const
 const hidden = atom({ plugin: 'enhanced-session-info', key: 'hidden' } as const, [] as string[], { shape: 'hidden-1' })
-// How many of the newest log rows to draw (0 = all), set with /activity feed <n|all>
-const feedMax = atom({ plugin: 'enhanced-session-info', key: 'feedMax' } as const, 0, { shape: 'feedmax-1' })
+// How many log rows to draw, set with /activity feed <n|all>: 0 the usual number, -1 all
+const feedMax = atom({ plugin: 'enhanced-session-info', key: 'feedMax' } as const, 0, { shape: 'feedmax-2' })
+// Redraws: the clock's tick, and each change of the helpers' status file
+const tick = atom({ plugin: 'enhanced-session-info', key: 'tick' } as const, 0, { shape: 'tick-1' })
+const helperRev = atom({ plugin: 'enhanced-session-info', key: 'helperRev' } as const, 0, { shape: 'helper-1' })
+
+const PANE = 'ps-activity'
+const TITLE = 'PS> Activity'
+const WORKING = 1000 // the pane's clock while Claude or a helper works
+const RESTING = 30_000 // ...and otherwise (for the countdowns)
+
+// Keeping the pane up to date never gets in the way of the session: a failure here costs one update
+const quiet = async (work: () => Promise<unknown>): Promise<void> => { try { await work() } catch { /* the next update repairs it */ } }
+
+// ─── The log ─────────────────────────────────────────────────────────────
+/** Adds a row and answers the id it got. */
+async function push($: EngineInterface, node: FeedNode): Promise<string> {
+  let id = node.id
+  await update($, feed, list => { const added = addNode(list, node); id = added.id; return added.list })
+  return id
+}
+const patch = ($: EngineInterface, id: string, fields: Partial<FeedNode>) =>
+  update($, feed, list => list.map(n => (n.id === id ? { ...n, ...fields } : n)))
+
+// A subagent's rows belong to the main turn that is running
+const mainTurnId = async ($: EngineInterface, fallback: string) => (await read($, turn))?.turnId ?? fallback
+
+/** A subagent's own row: added once, then filled in, whichever event comes first. */
+async function agentRow($: EngineInterface, agentId: string, about: Partial<FeedNode>, launchedBy?: string) {
+  const turnId = await mainTurnId($, agentId)
+  await update($, feed, list => {
+    // the call that launched it says the same thing twice: its row gives way
+    const rest = launchedBy ? list.filter(n => !(n.id === launchedBy && (n.label === 'Agent' || n.label === 'Task'))) : list
+    if (rest.some(n => n.kind === 'agent' && n.agentId === agentId)) return rest.map(n => (n.kind === 'agent' && n.agentId === agentId ? { ...n, ...about } : n))
+    return addNode(rest, { id: `agent-${agentId}`, turnId, kind: 'agent', label: 'subagent', isDone: false, at: Date.now(), agentId, ...about }).list
+  })
+}
+
+/** A session opened again starts with an empty pane: read its last turns back from the conversation. */
+async function restoreLog($: EngineInterface) {
+  if ((await read($, feed)).length > 0) return
+  let rows = await $.session.messages({ last: 400 })
+  // a long turn can hide the message that began it: look as far back as there is
+  if (Array.isArray(rows) && rows.length >= 400 && !rows.some(isTyped)) rows = await $.session.messages()
+  if (!Array.isArray(rows)) return
+  const past = pastFeed(rows)
+  if (past.length > 0) await update($, feed, list => (list.length > 0 ? list : past))
+}
+
+/** The color picked in another session since, if any. */
+async function syncColor($: EngineInterface) {
+  const color = await savedColor($)
+  if (color === (await read($, textColor))) return
+  await update($, textColor, () => color)
+  await applyLook($, color)
+}
+async function pickColor($: EngineInterface, color: number) {
+  await update($, textColor, () => color)
+  await $.store.set('textColor', color)
+  await applyLook($, color)
+}
+
+// ─── The clock ───────────────────────────────────────────────────────────
 let ticker: Timer | undefined
 let tickerMs = 0
 function runTicker($: EngineInterface, ms: number) {
@@ -93,20 +106,85 @@ function runTicker($: EngineInterface, ms: number) {
   ticker = $.clock.every(ms, () => { void update($, tick, n => (n + 1) % 1_000_000).catch(() => {}) })
 }
 
-// Usage refresh during a turn: the cheap figures (limits, cost, context size)
-// at most every 3 s, the full context breakdown at most every 20 s.
+// ─── Usage: limits, cost, context ────────────────────────────────────────
+// During a turn the cheap figures come at most every 3 s, the context
+// breakdown (a local estimate: no request is sent) at most every 20 s.
 let lastMeasure = 0
 let lastFullMeasure = 0
 function measureSoon($: EngineInterface) {
   const now = Date.now()
   if (now - lastMeasure < 3000) return
   lastMeasure = now
-  const full = now - lastFullMeasure >= 20_000
-  void measure($, full).catch(() => {})
+  void quiet(() => measure($, now - lastFullMeasure >= 20_000))
 }
 
-// ─── Codex / Gemini: poll their status file every second ────────────────
-const helperRev = atom({ plugin: 'enhanced-session-info', key: 'helperRev' } as const, 0, { shape: 'helper-1' })
+const idOf = (c: { id?: string; name: string }) =>
+  c.id ?? (/^MCP tools/i.test(c.name) ? 'mcp_tools' : /^Memory/i.test(c.name) ? 'memory_files' : /^Skills/i.test(c.name) ? 'skills' : c.name)
+
+async function measure($: EngineInterface, full = true) {
+  const whole = full || (await read($, usage)) === null
+  if (whole) lastFullMeasure = Date.now()
+  const u = await $.session.usage(whole ? { breakdown: 'summary' } : undefined)
+  const now = {
+    window: u.context.window,
+    limits: u.rateLimits.map(r => ({ kind: r.kind, percentUsed: r.percentUsed, resetsAt: r.resetsAt })),
+    usd: u.cost?.usd,
+    cache: u.promptCache && { ttl: u.promptCache.ttl, expiresAt: u.promptCache.expiresAt, recacheTokens: u.promptCache.recacheTokens },
+  }
+  if (!whole) {
+    await update($, usage, p => (p === null ? p : { ...p, ...now, contextTokens: u.context.tokens ?? p.contextTokens }))
+  } else {
+    const b = u.context.breakdown
+    const servers = new Map<string, { tokens: number; tools: number }>()
+    for (const t of b?.mcpTools ?? []) {
+      if (!t.isLoaded) continue
+      const s = servers.get(t.serverName) ?? { tokens: 0, tools: 0 }
+      servers.set(t.serverName, { tokens: s.tokens + t.tokens, tools: s.tools + 1 })
+    }
+    await update($, usage, () => ({
+      ...now,
+      contextTokens: u.context.tokens ?? b?.totalTokens ?? 0,
+      categories: (b?.categories ?? []).filter(c => c.kind === 'used' && c.tokens > 0).map(c => ({ id: idOf(c), name: c.name, tokens: c.tokens })),
+      free: (b?.categories ?? []).filter(c => c.kind === 'free').reduce((a, c) => a + c.tokens, 0),
+      startedAt: u.startedAt,
+      model: b?.modelLabel ?? b?.model ?? '',
+      autoCompactAt: b?.autoCompactThreshold,
+      autoCompactOn: b?.isAutoCompactEnabled ?? false,
+      mcpServers: [...servers].map(([name, s]) => ({ name, ...s })).sort((x, y) => y.tokens - x.tokens),
+      memory: (b?.memoryFiles ?? []).map(f => ({ name: f.path.split(/[\\/]/).slice(-2).join('/'), tokens: f.tokens })),
+      skills: (b?.skills?.skillFrontmatter ?? []).map(s => ({ name: s.name, tokens: s.tokens })).sort((x, y) => y.tokens - x.tokens),
+      skillsIncluded: b?.skills?.includedSkills ?? 0,
+      skillsTotal: b?.skills?.totalSkills ?? 0,
+    }))
+  }
+  // the limit readings of the last 3 hours (for the pace), and where cost stood when this run began
+  const at = Date.now()
+  await update($, extra, x => ({
+    ...x,
+    runStartAt: x.runStartAt ?? at,
+    runStartUsd: x.runStartUsd ?? u.cost?.usd,
+    history: appendReadings(x.history, at, u.rateLimits.map(r => ({ kind: r.kind, p: r.percentUsed }))),
+  }))
+}
+
+// ─── Token totals of every session here ──────────────────────────────────
+let totalsPoll: Timer | undefined
+let totalsRetry: Timer | undefined
+function startTotalsPoll($: EngineInterface) {
+  totalsPoll?.cancel()
+  const show = async (t: Totals) => { await update($, totals, () => t) }
+  const run = () => quiet(async () => {
+    const t = await refreshTotals($, show)
+    if (t) await show(t)
+    // the first count is still going, here or in another session: look again soon
+    totalsRetry?.cancel()
+    totalsRetry = live && (t === null || t.pct !== undefined) ? $.clock.after(5000, () => void run()) : undefined
+  })
+  $.clock.after(500, () => void run()) // after the pane has drawn
+  totalsPoll = $.clock.every(60_000, () => void run())
+}
+
+// ─── Codex / Gemini: their status file, every second ─────────────────────
 let helperPoll: Timer | undefined
 let polling = false
 function startHelperPoll($: EngineInterface) {
@@ -114,218 +192,54 @@ function startHelperPoll($: EngineInterface) {
   helperPoll = $.clock.every(1000, () => {
     if (polling) return
     polling = true
-    void (async () => {
+    void quiet(async () => {
       const { status, changed } = await readStatus($)
       const pidsChanged = await checkPids($, status)
       if (changed || pidsChanged) await update($, helperRev, n => (n + 1) % 1_000_000)
-      // a helper at work keeps the pane ticking every second
-      const t = await read($, turn)
-      const claudeRunning = t !== null && t.endedAt === undefined
-      runTicker($, anyActive(status) || claudeRunning ? 1000 : 30_000)
-    })()
-      .catch(() => {})
-      .finally(() => { polling = false })
+      if (live) runTicker($, anyActive(status) || (await isRunning($)) ? WORKING : RESTING)
+    }).finally(() => { polling = false })
   })
 }
+const isRunning = async ($: EngineInterface) => { const t = await read($, turn); return t !== null && t.endedAt === undefined }
 
-const fmtDur = (s: number) => (s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, '0')}s`)
-
-// Rate limits + cost + context size, and with `full` the context breakdown
-// (a local estimate: no request is sent either way)
-async function measure($: EngineInterface, full = true) {
-  const prev = await read($, usage)
-  if (!full && prev !== null) {
-    const u = await $.session.usage()
-    await update($, usage, p => (p === null ? p : {
-      ...p,
-      contextTokens: u.context.tokens ?? p.contextTokens,
-      window: u.context.window,
-      limits: u.rateLimits.map(r => ({ kind: r.kind, percentUsed: r.percentUsed, resetsAt: r.resetsAt })),
-      usd: u.cost?.usd,
-    }))
-    await recordReadings($, u.rateLimits, u.cost?.usd)
-    return
-  }
-  lastFullMeasure = Date.now()
-  const u = await $.session.usage({ breakdown: 'summary' })
-  const b = u.context.breakdown
-  const cats = (b?.categories ?? [])
-    .filter(c => c.kind === 'used' && c.tokens > 0)
-    .map(c => ({ name: c.name, tokens: c.tokens }))
-  const free = (b?.categories ?? []).filter(c => c.kind === 'free').reduce((a, c) => a + c.tokens, 0)
-
-  const servers = new Map<string, { tokens: number; tools: number }>()
-  for (const t of b?.mcpTools ?? []) {
-    if (!t.isLoaded) continue
-    const s = servers.get(t.serverName) ?? { tokens: 0, tools: 0 }
-    servers.set(t.serverName, { tokens: s.tokens + t.tokens, tools: s.tools + 1 })
-  }
-  const base = (p: string) => p.split(/[\\/]/).slice(-2).join('/')
-
-  await update($, usage, () => ({
-    contextTokens: u.context.tokens ?? b?.totalTokens ?? 0,
-    window: u.context.window,
-    categories: cats,
-    limits: u.rateLimits.map(r => ({ kind: r.kind, percentUsed: r.percentUsed, resetsAt: r.resetsAt })),
-    usd: u.cost?.usd,
-    startedAt: u.startedAt,
-    model: b?.model ?? '',
-    free,
-    autoCompactAt: b?.autoCompactThreshold,
-    autoCompactOn: b?.isAutoCompactEnabled ?? false,
-    mcpServers: [...servers].map(([name, s]) => ({ name, ...s })).sort((x, y) => y.tokens - x.tokens),
-    memory: (b?.memoryFiles ?? []).map(f => ({ name: base(f.path), tokens: f.tokens })),
-    skills: (b?.skills?.skillFrontmatter ?? []).map(s => ({ name: s.name, tokens: s.tokens })).sort((x, y) => y.tokens - x.tokens),
-    skillsIncluded: b?.skills?.includedSkills ?? 0,
-    skillsTotal: b?.skills?.totalSkills ?? 0,
-  }))
-
-  await recordReadings($, u.rateLimits, u.cost?.usd)
-}
-
-// The limit readings of the last 3 hours (for the pace), and where cost stood when this run began
-async function recordReadings($: EngineInterface, limits: readonly { kind: string; percentUsed: number }[], usd: number | undefined) {
-  const now = Date.now()
-  await update($, extra, x => ({
-    ...x,
-    runStartAt: x.runStartAt ?? now,
-    runStartUsd: x.runStartUsd ?? usd,
-    history: appendReadings(x.history, now, limits.map(r => ({ kind: r.kind, p: r.percentUsed }))),
-  }))
-}
-
-const fmtHM = (ms: number) => {
-  const m = Math.max(0, Math.round(ms / 60_000))
-  return m >= 60 ? `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, '0')}m` : `${m}m`
-}
-const clock = (t: number) => {
-  const d = new Date(t)
-  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
-}
-
+// ─── The pane ────────────────────────────────────────────────────────────
 // Open the pane when it is gone or waits undrawn. A second open of a pane that
 // is up and drawing redraws it (a flicker), so that only happens when forced.
 async function ensurePane($: EngineInterface, force = false) {
   try {
     const pane = (await $.ui.panes()).find(p => p.id === PANE)
-    if (!pane || !pane.isPlaced || force) await $.ui.open({ id: PANE, title: 'PS> Activity' })
+    if (!pane || !pane.isPlaced || force) await $.ui.open({ id: PANE, title: TITLE })
   } catch {
     // no surface yet: session.attach or the surface watch tries again
   }
 }
 
-// ─── Drawing health ──────────────────────────────────────────────────────
 // A pane can be listed by the engine and never drawn (seen in a resumed
 // session): the app then shows "has not drawn in this pane". So the mod counts
 // its draws, and a pane still undrawn a few seconds after the window connects
 // is opened again, once.
-let renderCount = 0
-let lastRenderAt = 0
-let lastRenderMs = 0
-let lastRenderError = ''
+const drawn = { count: 0, at: 0, ms: 0, error: '' }
 let drawCheck: Timer | undefined
 function checkDrawnSoon($: EngineInterface) {
   drawCheck?.cancel()
-  const before = renderCount
+  const before = drawn.count
   drawCheck = $.clock.after(3000, () => {
-    if (renderCount !== before) return
-    void (async () => {
+    if (drawn.count !== before) return
+    void quiet(async () => {
       const pane = (await $.ui.panes()).find(p => p.id === PANE)
       // reopen a pane that is gone, waiting, or shown but blank; leave a background tab alone
       if (!pane || !pane.isPlaced || pane.isShown) await ensurePane($, true)
-    })().catch(() => {})
+    })
   })
 }
 
-// Newest turn on top; inside a turn, its prompt stays as the header and the
-// newest step comes right under it.
-function newestFirst(list: FeedNode[]): FeedNode[] {
-  const groups: FeedNode[][] = []
-  for (const n of list) {
-    if (n.kind === 'prompt' || groups.length === 0) groups.push([n])
-    else groups[groups.length - 1]!.push(n)
-  }
-  return groups.reverse().flatMap(g =>
-    g[0]?.kind === 'prompt' ? [g[0], ...g.slice(1).reverse()] : [...g].reverse(),
-  )
-}
-
-const fmt = (n: number) =>
-  n >= 1_000_000 ? `${(n / 1_000_000).toFixed(2)}M` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(Math.round(n))
-
-// A small progress ring as SVG
-const ring = (pct: number, color: string) => {
-  const r = 15, c = 2 * Math.PI * r, p = Math.max(0, Math.min(100, pct))
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40" width="40" height="40">` +
-    `<circle cx="20" cy="20" r="${r}" fill="none" stroke="#262626" stroke-width="5"/>` +
-    `<circle cx="20" cy="20" r="${r}" fill="none" stroke="${color}" stroke-width="5" stroke-linecap="round" ` +
-    `stroke-dasharray="${(c * p) / 100} ${c}" transform="rotate(-90 20 20)"/></svg>`
-}
-const limitColor = (p: number) => (p >= 90 ? '#e74856' : p >= 70 ? '#f9a825' : '#16c60c')
-const limitName = (k: string) =>
-  k === 'five_hour' ? '5h session' : k.replace(/^seven_day/, '7-day').replace(/^five_hour/, '5h').replace(/_/g, ' ')
-const resetIn = (iso?: string) => {
-  if (!iso) return ''
-  const ms = new Date(iso).getTime() - Date.now()
-  if (!(ms > 0)) return ''
-  const h = Math.floor(ms / 3_600_000), m = Math.round((ms % 3_600_000) / 60_000)
-  return h >= 24 ? ` · resets in ${Math.floor(h / 24)}d ${h % 24}h` : ` · resets in ${h}h ${m}m`
-}
-
-const MAX_NODES = 300
-const clip = (s: unknown, n: number) => {
-  const one = String(s ?? '').replace(/\s+/g, ' ').trim()
-  return one.length > n ? one.slice(0, n - 1) + '…' : one
-}
-
-// Each row needs its own id (it is the row's key when drawn): a step the API
-// retries comes again with the same turn and index, so a repeated id gets a suffix.
-const push = ($: EngineInterface, node: FeedNode) =>
-  update($, feed, list => {
-    let id = node.id
-    for (let n = 2; list.some(x => x.id === id); n++) id = `${node.id}~${n}`
-    return [...list, { ...node, id }].slice(-MAX_NODES)
-  })
-
-// Drawing guard: rows with the same id (from an older version) are drawn with distinct keys
-function uniqueKeys(list: FeedNode[]): { node: FeedNode; key: string }[] {
-  const seen = new Map<string, number>()
-  return list.map(node => {
-    const n = (seen.get(node.id) ?? 0) + 1
-    seen.set(node.id, n)
-    return { node, key: n === 1 ? node.id : `${node.id}~dup${n}` }
-  })
-}
-const patch = ($: EngineInterface, id: string, fields: Partial<FeedNode>) =>
-  update($, feed, list => list.map(n => (n.id === id ? { ...n, ...fields } : n)))
-
-// What a tool call is about, in one line
-function describe(e: Record<string, unknown>): string {
-  for (const k of ['command', 'description', 'file_path', 'pattern', 'url', 'query', 'prompt', 'skill', 'path']) {
-    const v = e[k]
-    if (typeof v === 'string' && v.length > 0) return v
-  }
-  return ''
-}
-
-// Depth in the tree: the main loop's steps at 1, a subagent's row at 2, its steps at 3
-const depthOf = (agentId?: string) => (agentId === undefined ? 1 : 3)
-// A subagent's rows are grouped under the main turn that is running
-const mainTurnId = async ($: EngineInterface, fallback: string) => (await read($, turn))?.turnId ?? fallback
-
-const DONE_LABEL: Record<string, string> = { answer: 'answered', aborted: 'stopped', error: 'ended by an API error', refusal: 'refused' }
-
-// The live work (pane, timers, the helpers' poll) runs only once something
-// draws: the desktop app attaches a surface, a script run (`claude -p`) never
-// does. `isInteractive` can't tell them apart: the app runs Claude Code in
-// SDK mode, which reports false just like a script.
+// ─── Live only while a window shows the session ──────────────────────────
+// The desktop app attaches a surface, a script run (`claude -p`) never does.
+// `isInteractive` can't tell them apart: the app runs Claude Code in SDK mode,
+// which reports false just like a script.
 let live = false
 async function hasSurface($: EngineInterface): Promise<boolean> {
-  try {
-    return (await $.session.surfaces()).length > 0
-  } catch {
-    return false
-  }
+  try { return (await $.session.surfaces()).length > 0 } catch { return false }
 }
 function goLive($: EngineInterface) {
   if (live) return
@@ -333,9 +247,18 @@ function goLive($: EngineInterface) {
   surfaceWatch?.cancel()
   void ensurePane($)
   checkDrawnSoon($)
-  void measure($).catch(() => {})
-  runTicker($, 30_000)
+  void quiet(() => restoreLog($))
+  void quiet(() => measure($))
+  void quiet(async () => runTicker($, (await isRunning($)) ? WORKING : RESTING))
   startHelperPoll($)
+  startTotalsPoll($)
+}
+/** The window went to another session: nobody sees the pane, so its timers rest until one is back. */
+function rest($: EngineInterface) {
+  live = false
+  for (const t of [ticker, helperPoll, totalsPoll, totalsRetry, drawCheck]) t?.cancel()
+  ticker = helperPoll = totalsPoll = totalsRetry = drawCheck = undefined
+  watchForSurface($)
 }
 
 // Should no attach event come, a light check every 2 s starts the live work
@@ -345,17 +268,20 @@ function watchForSurface($: EngineInterface) {
   surfaceWatch?.cancel()
   surfaceWatch = $.clock.every(2000, () => {
     if (live) { surfaceWatch?.cancel(); return }
-    void hasSurface($).then(has => { if (has) goLive($) }).catch(() => {})
+    void hasSurface($).then(has => { if (has) goLive($) })
   })
 }
 
-export const register: Register = on => {
-  on('session.start', async ($, e, next) => {
-    const saved = Number((await $.store.get('textColor')) ?? 0)
-    const i = Number.isInteger(saved) && saved >= 0 && saved < TEXT_COLORS.length ? saved : 0
-    await update($, textColor, () => i)
-    await applyLook($)
+const DONE_LABEL: Record<string, string> = { answer: 'answered', aborted: 'stopped', error: 'ended by an API error', refusal: 'refused' }
 
+export const register: Register = on => {
+  // ─── The session ───────────────────────────────────────────────────────
+  on('session.start', async ($, e, next) => {
+    await quiet(async () => {
+      const color = await savedColor($)
+      await update($, textColor, () => color)
+      await applyLook($, color)
+    })
     await $.command.register({ name: 'activity', description: 'Open the live Claude activity pane' })
     if (e.isInteractive || e.surface !== null || (await hasSurface($))) goLive($)
     else watchForSurface($)
@@ -366,10 +292,13 @@ export const register: Register = on => {
   // history and the text color stay, they are not about the conversation)
   on('session.end', async ($, e, next) => {
     if (e.reason === 'clear') {
-      await update($, feed, () => [])
-      await update($, turn, () => null)
-      await update($, split, () => ZERO)
-      await update($, extra, x => ({ history: x.history, toolCounts: [] }))
+      await quiet(async () => {
+        await update($, feed, () => [])
+        await update($, turn, () => null)
+        await update($, waiting, () => null)
+        await update($, split, () => ZERO)
+        await update($, extra, x => ({ history: x.history, toolCounts: [] }))
+      })
     }
     return next(e)
   })
@@ -380,36 +309,266 @@ export const register: Register = on => {
     goLive($) // the first window to attach starts the live work
     void ensurePane($)
     checkDrawnSoon($)
+    void quiet(() => syncColor($))
+    return next(e)
+  })
+  on('session.detach', async ($, e, next) => {
+    $.clock.after(1500, () => { void quiet(async () => { if (live && !(await hasSurface($))) rest($) }) })
+    return next(e)
+  })
+
+  // Claude waits on the person: a permission, or an answer
+  on('session.state', async ($, e, next) => {
+    await quiet(async () => {
+      const w = await read($, waiting)
+      if (e.status === 'waiting') {
+        if (w === null || w.for !== (e.waitingFor ?? '')) await update($, waiting, () => ({ for: e.waitingFor ?? '', since: Date.now() }))
+      } else if (w !== null) await update($, waiting, () => null)
+    })
     return next(e)
   })
 
   // After each turn, and when a rate-limit window moves a point
   on('session.measure', async ($, e, next) => {
-    if (live) void measure($, false).catch(() => {})
+    if (live) void quiet(() => measure($, false))
     return next(e)
   })
 
-  // /activity: (re)open the pane, and say what the mod sees, to check a session where it stays blank
+  on('classic.PreCompact', async ($, e, next) => {
+    await quiet(async () => push($, {
+      id: `compact-${Date.now()}`, turnId: await mainTurnId($, 'compact'), kind: 'compact', label: 'compacting the conversation',
+      title: e.trigger === 'manual' ? 'you asked for it' : 'the context is full', isDone: false, at: Date.now(),
+    }))
+    return next(e)
+  }).catch(($, e, next) => next(e))
+  on('classic.PostCompact', async ($, e, next) => {
+    await quiet(() => update($, feed, list => list.map(n => (n.kind === 'compact' && !n.isDone ? { ...n, isDone: true, endedAt: Date.now() } : n))))
+    if (live) void quiet(() => measure($))
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  // ─── Turns ─────────────────────────────────────────────────────────────
+  on('turn.start', async ($, e, next) => {
+    const agentId = e.agentId
+    if (agentId !== undefined) {
+      await quiet(async () => {
+        const known = (await read($, feed)).some(n => n.kind === 'agent' && n.agentId === agentId)
+        // woken again, or new: the list knows its type and task
+        const info = known ? undefined : (await $.agent.list().catch(() => [])).find(a => a.id === agentId)
+        await agentRow($, agentId, {
+          isDone: false, endedAt: undefined, isError: undefined, note: undefined,
+          ...(!known && { label: info?.type ?? 'subagent', title: clip(info?.description || e.text, 90) }),
+        })
+      })
+      return next(e)
+    }
+    // Every new message brings the pane back if it was closed
+    if (!live && (await hasSurface($))) goLive($)
+    if (live) {
+      void ensurePane($)
+      runTicker($, WORKING)
+      void quiet(() => syncColor($))
+    }
+    await quiet(async () => {
+      const now = Date.now()
+      await update($, turn, () => ({ turnId: e.turnId, startedAt: now, tools: 0, steps: 0, outTokens: 0 }))
+      const usdNow = (await read($, usage))?.usd
+      await update($, extra, x => ({ ...x, turnStartUsd: usdNow }))
+      await update($, feed, list => keepTurns(closeLoop(list, undefined, now), 2)) // with this one, the last 3 turns
+      await push($, { id: `prompt-${e.turnId}`, turnId: e.turnId, kind: 'prompt', label: promptLabel(e.text), isDone: true, at: now })
+    })
+    return next(e)
+  })
+
+  // Each model request: its thinking, its text and the calls it writes, block by block
+  on('turn.step', async function* ($, e, next) {
+    const agentId = e.agentId
+    let turnId = e.turnId
+    await quiet(async () => {
+      if (agentId === undefined) await update($, turn, t => (t ? { ...t, steps: t.steps + 1, model: e.model, effort: e.effort === undefined ? undefined : String(e.effort) } : t))
+      else turnId = await mainTurnId($, e.turnId)
+      await update($, feed, list => closeLoop(list, agentId, Date.now()))
+    })
+
+    let row: { id: string; index: number; kind: 'think' | 'text' | 'tool'; buf: string; chars: number } | undefined
+    let lastFlush = 0
+    let textChars = 0
+    let toolChars = 0
+    let sawThinking = false
+    let hidThinking = false
+    let lastThought = '' // the last thinking row of this answer
+    const detail = () => (row!.kind === 'think' ? row!.buf.slice(-1200) : row!.kind === 'text' ? clip(row!.buf, 300) : draftDetail(row!.chars))
+    const close = async () => {
+      if (!row) return
+      const { id, kind, buf } = row
+      const end = Date.now()
+      const isHidden = kind === 'think' && buf.trim() === ''
+      if (isHidden) hidThinking = true
+      // a call stays a draft until the engine runs it
+      const last = kind === 'tool' ? { detail: undefined } : { detail: detail(), isDone: true, endedAt: end, ...(kind === 'text' && { label: 'wrote' }), ...(isHidden && { label: 'thinking (text hidden by the API)' }) }
+      row = undefined
+      await patch($, id, last)
+    }
+    const begin = async (kind: 'think' | 'text' | 'tool', index: number, id: string, label: string) => {
+      await close()
+      row = { id, index, kind, buf: '', chars: 0 }
+      lastFlush = Date.now()
+      row.id = await push($, { id, turnId, kind, label, isDone: false, at: Date.now(), agentId, ...(kind === 'tool' && { isDraft: true }) })
+      if (kind === 'think') lastThought = row.id
+    }
+    const flush = async () => {
+      if (!row || Date.now() - lastFlush < 350) return
+      lastFlush = Date.now()
+      await patch($, row.id, { detail: detail() })
+    }
+
+    for await (const c of next(e)) {
+      await quiet(async () => {
+        if (c.kind === 'thinking') {
+          sawThinking = true
+          if (row?.index !== c.index || row.kind !== 'think') await begin('think', c.index, `think-${e.turnId}-${e.index}-${c.index}`, 'thinking')
+          row!.buf += c.text
+          await flush()
+        } else if (c.kind === 'text') {
+          if (row?.index !== c.index || row.kind !== 'text') await begin('text', c.index, `text-${e.turnId}-${e.index}-${c.index}`, 'writing')
+          row!.buf += c.text
+          textChars += c.text.length
+          await flush()
+        } else if (c.kind === 'tool') {
+          await begin('tool', c.index, `tool-${c.id}`, shortTool(c.name))
+        } else if (c.kind === 'input') {
+          toolChars += c.json.length
+          if (row?.kind === 'tool' && row.index === c.index) { row.chars += c.json.length; await flush() }
+        } else if (c.kind === 'stop') {
+          await close()
+          const u = c.usage
+          const out = u?.output_tokens ?? 0
+          if (agentId === undefined && out > 0) await update($, turn, t => (t ? { ...t, outTokens: t.outTokens + out } : t))
+          if (u) {
+            const part = splitOutput(out, textChars, toolChars, sawThinking)
+            // how much it thought is known now, even when the text is hidden
+            if (lastThought !== '' && part.thinking >= 50) await patch($, lastThought, { title: `≈ ${fmt(part.thinking)} tokens` })
+            await update($, split, s => ({
+              thinking: s.thinking + part.thinking,
+              text: s.text + part.text,
+              tools: s.tools + part.tools,
+              input: s.input + u.input_tokens,
+              cacheRead: s.cacheRead + u.cache_read_input_tokens,
+              cacheWrite: s.cacheWrite + u.cache_creation_input_tokens,
+              thinkingHidden: s.thinkingHidden || hidThinking,
+            }))
+          }
+          // each response carries fresh 5h / 7-day readings and a new context size
+          if (live) measureSoon($)
+        }
+      })
+      yield c
+    }
+    await quiet(close)
+  })
+
+  // Tool calls: the row the model wrote starts to run, and closes when the result comes back
+  on('tool.call', async ($, e, next) => {
+    const agentId = e.agentId
+    const tool = shortTool(String(e.tool))
+    let id = `tool-${e.tool_use_id}`
+    await quiet(async () => {
+      const about = describeTool(String(e.tool), e as unknown as Record<string, unknown>)
+      const turnId = await mainTurnId($, '')
+      const at = Date.now()
+      const wanted = id
+      await update($, feed, list => {
+        const draft = list.find(n => n.id === wanted && n.isDraft)
+        if (draft) return list.map(n => (n === draft ? { ...n, isDraft: undefined, detail: undefined, ...about, at } : n))
+        const added = addNode(list, { id: wanted, turnId, kind: 'tool', label: tool, ...about, isDone: false, at, agentId })
+        id = added.id
+        return added.list
+      })
+      if (agentId === undefined) await update($, turn, t => (t ? { ...t, tools: t.tools + 1 } : t))
+      await update($, extra, x => {
+        const counts = x.toolCounts.some(c => c.name === tool)
+          ? x.toolCounts.map(c => (c.name === tool ? { ...c, count: c.count + 1 } : c))
+          : [...x.toolCounts, { name: tool, count: 1 }]
+        return { ...x, toolCounts: counts.sort((a, b) => b.count - a.count).slice(0, 40) }
+      })
+    })
+    const ran = await next(e)
+    await quiet(() => {
+      const wrong = ran.deny ?? (ran.isError ? ran.text || 'failed' : undefined)
+      return patch($, id, { isDone: true, endedAt: Date.now(), ...(wrong !== undefined && { isError: true, note: clip(wrong, 180) }) })
+    })
+    return ran
+  }).catch(($, e, next) => next(e)) // the pane never blocks a tool
+
+  // A subagent starts: its type and task name its row
+  on('agent.spawn', async ($, e, next) => {
+    const r = await next(e)
+    if (r.agentId !== undefined) {
+      const agentId = r.agentId
+      await quiet(() => agentRow($, agentId, { label: e.subagentType || 'subagent', title: clip(e.description || e.prompt, 90) }, e.tool_use_id ? `tool-${e.tool_use_id}` : undefined))
+    }
+    return r
+  }).catch(($, e, next) => next(e))
+
+  on('turn.complete', async ($, e, next) => {
+    const now = Date.now()
+    const agentId = e.agentId
+    const why = e.reason === 'aborted' ? 'stopped' : undefined
+    const failed = e.reason === 'error' || e.reason === 'refusal'
+    if (agentId !== undefined) {
+      // the subagent finished: close its row
+      await quiet(() => update($, feed, list => closeLoop(list, agentId, now, why).map(n =>
+        n.kind === 'agent' && n.agentId === agentId ? { ...n, isDone: true, endedAt: now, ...((failed || why) && { isError: true, note: DONE_LABEL[e.reason] }) } : n)))
+      return next(e)
+    }
+    const id = `done-${e.turnId}`
+    await quiet(async () => {
+      await update($, turn, t => (t ? { ...t, endedAt: now } : t))
+      await update($, waiting, () => null)
+      await update($, feed, list => closeLoop(list, undefined, now, why))
+      const t = await read($, turn)
+      const title = t ? `${fmtDur((now - t.startedAt) / 1000)} · ${count(t.tools, 'tool')} · ${fmt(t.outTokens)} tok out` : undefined
+      await push($, { id, turnId: e.turnId, kind: 'done', label: DONE_LABEL[e.reason] ?? e.reason, title, isDone: true, isError: failed || undefined, at: now })
+    })
+    if (live) runTicker($, RESTING)
+    // what the turn that just ended cost
+    void quiet(async () => {
+      if (live) await measure($)
+      const usd = (await read($, usage))?.usd
+      const t = await read($, turn)
+      const from = (await read($, extra)).turnStartUsd
+      const cost = usd !== undefined && from !== undefined ? usd - from : undefined
+      await update($, extra, x => ({
+        ...x,
+        lastTurnUsd: cost ?? x.lastTurnUsd,
+        lastTurnSecs: t ? Math.round(((t.endedAt ?? now) - t.startedAt) / 1000) : x.lastTurnSecs,
+      }))
+      if (cost !== undefined && cost > 0) await update($, feed, list => list.map(n => (n.id === id && n.title ? { ...n, title: `${n.title} · ~$${cost.toFixed(2)}` } : n)))
+    })
+    return next(e)
+  })
+
+  // ─── /activity: (re)open the pane, and say what the mod sees ───────────
   on('command.run', { command: 'activity' }, async ($, e) => {
-    // section switches: minimal | hide <section> | show <section> | show all
+    // minimal | hide <section> | show <section|all> | feed <n|all> | dump
     const [verb, what] = String(e.args ?? '').trim().toLowerCase().split(/\s+/)
     let note = ''
     if (verb === 'minimal') {
       await update($, hidden, () => [...SECTIONS])
       note = 'Showing the header only. /activity show all brings everything back.'
     } else if ((verb === 'hide' || verb === 'show') && what) {
-      const names = what === 'all' ? [...SECTIONS] : SECTIONS.filter(s => s === what)
+      const names: string[] = what === 'all' ? [...SECTIONS] : SECTIONS.filter(s => s === what)
       if (names.length === 0) note = `Unknown section "${what}". Sections: ${SECTIONS.join(', ')}.`
       else {
-        await update($, hidden, h => (verb === 'hide' ? [...new Set([...h, ...names])] : h.filter(x => !names.includes(x as never))))
+        await update($, hidden, h => (verb === 'hide' ? [...new Set([...h, ...names])] : h.filter(x => !names.includes(x))))
         note = `${verb === 'hide' ? 'Hidden' : 'Showing'}: ${names.join(', ')}.`
       }
     } else if (verb === 'feed' && what) {
-      const n = what === 'all' ? 0 : Math.max(1, Math.floor(Number(what)))
+      const n = what === 'all' ? -1 : Math.max(1, Math.floor(Number(what)))
       if (Number.isNaN(n)) note = 'Use /activity feed <number> or /activity feed all.'
       else {
         await update($, feedMax, () => n)
-        note = n === 0 ? 'Log: all rows.' : `Log: the newest ${n} rows.`
+        note = n < 0 ? 'Log: all rows.' : `Log: the newest ${n} rows.`
       }
     } else if (verb === 'dump') {
       // the log's rows, as the pane gets them, to a file in the temp folder (for debugging a blank pane)
@@ -419,7 +578,7 @@ export const register: Register = on => {
         await $.fs.write(path, JSON.stringify(await read($, feed), null, 1))
         note = `Log rows saved to ${path}`
       } catch (err) {
-        note = `Could not save the log rows (${String((err as Error)?.message ?? err).slice(0, 120)})`
+        note = `Could not save the log rows (${clip((err as Error)?.message ?? err, 120)})`
       }
     } else if (verb) {
       note = `Unknown option "${verb}". Try: /activity minimal, /activity hide <${SECTIONS.join('|')}>, /activity show all, /activity feed <n|all>, /activity dump.`
@@ -427,442 +586,75 @@ export const register: Register = on => {
     if (!live && (await hasSurface($))) goLive($)
     let opened = 'reopened'
     try {
-      await $.ui.open({ id: PANE, title: 'PS> Activity' })
+      await $.ui.open({ id: PANE, title: TITLE })
     } catch (err) {
-      opened = `could not open (${String((err as Error)?.message ?? err).slice(0, 120)})`
+      opened = `could not open (${clip((err as Error)?.message ?? err, 120)})`
     }
     const surfaces = await $.session.surfaces().catch(() => [] as const)
     const pane = (await $.ui.panes().catch(() => [])).find(p => p.id === PANE)
-    const status = currentStatus()
-    const ago = lastRenderAt === 0 ? 'never' : `${Math.round((Date.now() - lastRenderAt) / 1000)} s ago`
+    const tot = await read($, totals)
+    const rows = await read($, feed)
     const lines = [
       `Activity pane ${opened}.`,
       `live: ${live ? 'yes' : 'no'} · windows attached: ${surfaces.length ? surfaces.join(', ') : 'none'}`,
       `pane: ${pane ? `${pane.isPlaced ? 'placed' : 'waiting'}, ${pane.isShown ? 'shown' : 'in a background tab'}` : 'not listed'}`,
-      `drawn: ${renderCount} times, last ${ago}${lastRenderAt ? ` (${lastRenderMs} ms)` : ''}`,
-      `last drawing error: ${lastRenderError || 'none'}`,
-      `helpers status file: ${status ? 'read' : 'not found (the Helpers box stays hidden)'}`,
+      `drawn: ${drawn.count} times, last ${drawn.at === 0 ? 'never' : `${Math.round((Date.now() - drawn.at) / 1000)} s ago (${drawn.ms} ms)`}`,
+      `last drawing error: ${drawn.error || 'none'}`,
+      `helpers status file: ${currentStatus() ? 'read' : 'not found (the Helpers box stays hidden)'}`,
       `hidden sections: ${(await read($, hidden)).join(', ') || 'none'}`,
-      await (async () => {
-        const rows = await read($, feed)
-        const dups = rows.length - new Set(rows.map(r => r.id)).size
-        const chars = rows.reduce((a, r) => a + r.label.length + (r.detail?.length ?? 0), 0)
-        return `feed: ${rows.length} rows, ${dups} repeated ids, ${chars} characters`
-      })(),
+      `token totals: ${tot === null ? 'not counted yet' : tot.pct !== undefined ? `first count at ${tot.pct}%` : `${tot.files} transcripts, counted ${Math.round((Date.now() - tot.at) / 1000)} s ago`}`,
+      `feed: ${rows.length} rows, ${rows.length - new Set(rows.map(r => r.id)).size} repeated ids, ${rows.reduce((a, r) => a + r.label.length + (r.title?.length ?? 0) + (r.detail?.length ?? 0), 0)} characters`,
     ]
     return { text: (note ? note + '\n' : '') + lines.join('\n') }
   })
 
-  // A new turn: the root of the tree
-  on('turn.start', async ($, e, next) => {
-    if (e.agentId !== undefined) {
-      await push($, {
-        id: `agent-${e.turnId}`, turnId: await mainTurnId($, e.turnId), kind: 'agent',
-        label: 'subagent', detail: clip(e.text, 140), depth: 2, isDone: false, at: Date.now(),
-      })
-      return next(e)
-    }
-    // Every new message brings the pane back if it was closed
-    if (!live && (await hasSurface($))) goLive($)
-    if (live) {
-      void ensurePane($)
-      runTicker($, 1000)
-    }
-    await update($, turn, () => ({ turnId: e.turnId, startedAt: Date.now(), tools: 0, steps: 0, outTokens: 0 }))
-    const usdNow = (await read($, usage))?.usd
-    await update($, extra, x => ({ ...x, turnStartUsd: usdNow }))
-    // keep only the last 3 turns' worth of nodes
-    await update($, feed, list => {
-      const turns = [...new Set(list.filter(n => n.kind === 'prompt').map(n => n.turnId))]
-      const keep = new Set(turns.slice(-2))
-      return list.filter(n => keep.has(n.turnId))
-    })
-    await push($, {
-      id: `prompt-${e.turnId}`, turnId: e.turnId, kind: 'prompt',
-      label: e.text === '' ? '(continue)' : clip(e.text, 200), depth: 0, isDone: true, at: Date.now(),
-    })
-    return next(e)
-  })
-
-  // Each model request: stream thinking and text into the tree
-  on('turn.step', async function* ($, e, next) {
-    const depth = depthOf(e.agentId)
-    const group = e.agentId === undefined ? e.turnId : await mainTurnId($, e.turnId)
-    if (e.agentId === undefined) await update($, turn, t => (t ? { ...t, steps: t.steps + 1 } : t))
-
-    let thinkId: string | undefined
-    let thinkBuf = ''
-    let sawThinking = false
-    let textId: string | undefined
-    let textBuf = ''
-    let lastFlush = 0
-    let toolChars = 0
-    const flush = async (force = false) => {
-      const now = Date.now()
-      if (!force && now - lastFlush < 350) return
-      lastFlush = now
-      if (thinkId) await patch($, thinkId, { detail: thinkBuf.slice(-1200) })
-      if (textId) await patch($, textId, { detail: clip(textBuf, 300) })
-    }
-
-    for await (const c of next(e)) {
-      if (c.kind === 'thinking') {
-        sawThinking = true
-        if (!thinkId) {
-          thinkId = `think-${e.turnId}-${e.index}-${c.index}`
-          await push($, { id: thinkId, turnId: group, kind: 'think', label: 'thinking', detail: '', depth, isDone: false, at: Date.now() })
-        }
-        thinkBuf += c.text
-        await flush()
-      } else if (c.kind === 'text') {
-        if (!textId) {
-          textId = `text-${e.turnId}-${e.index}-${c.index}`
-          await push($, { id: textId, turnId: group, kind: 'text', label: 'writing', detail: '', depth, isDone: false, at: Date.now() })
-        }
-        textBuf += c.text
-        await flush()
-      } else if (c.kind === 'input') {
-        toolChars += c.json.length
-      } else if (c.kind === 'stop') {
-        await flush(true)
-        const hidden = sawThinking && thinkBuf.trim() === ''
-        if (thinkId) await patch($, thinkId, { isDone: true, ...(hidden ? { label: 'thinking (text hidden by the API)' } : {}) })
-        if (textId) await patch($, textId, { isDone: true })
-        const u = c.usage
-        const out = u?.output_tokens ?? 0
-        if (e.agentId === undefined && out > 0) await update($, turn, t => (t ? { ...t, outTokens: t.outTokens + out } : t))
-        if (u) {
-          const part = splitOutput(out, textBuf.length, toolChars, sawThinking)
-          await update($, split, s => ({
-            thinking: s.thinking + part.thinking,
-            text: s.text + part.text,
-            tools: s.tools + part.tools,
-            input: s.input + u.input_tokens,
-            cacheRead: s.cacheRead + u.cache_read_input_tokens,
-            cacheWrite: s.cacheWrite + u.cache_creation_input_tokens,
-            thinkingHidden: s.thinkingHidden || hidden,
-          }))
-        }
-        // each response carries fresh 5h / 7-day readings and a new context size
-        if (live) measureSoon($)
-      }
-      yield c
-    }
-    await flush(true)
-  })
-
-  // Tool calls: one branch each, closed when the result comes back
-  on('tool.call', async ($, e, next) => {
-    const id = `tool-${e.tool_use_id}`
-    const depth = depthOf(e.agentId)
-    const tool = shortTool(String(e.tool))
-    if (e.agentId === undefined) await update($, turn, t => (t ? { ...t, tools: t.tools + 1 } : t))
-    await update($, extra, x => {
-      const found = x.toolCounts.some(c => c.name === tool)
-      const counts = found
-        ? x.toolCounts.map(c => (c.name === tool ? { ...c, count: c.count + 1 } : c))
-        : [...x.toolCounts, { name: tool, count: 1 }]
-      return { ...x, toolCounts: counts.sort((a, b) => b.count - a.count).slice(0, 40) }
-    })
-    await push($, {
-      id, turnId: (await read($, turn))?.turnId ?? '', kind: 'tool', label: tool,
-      detail: clip(describe(e as unknown as Record<string, unknown>), 160), depth, isDone: false, at: Date.now(),
-    })
-    const ran = await next(e)
-    await patch($, id, { isDone: true, isError: ran.deny !== undefined || ran.isError === true })
-    return ran
-  }).catch(($, e, next) => next(e)) // the pane never blocks a tool
-
-  on('turn.complete', async ($, e, next) => {
-    if (e.agentId !== undefined) {
-      // the subagent finished: close its row
-      await patch($, `agent-${e.turnId}`, { isDone: true, isError: e.reason === 'error' || e.reason === 'refusal' })
-      return next(e)
-    }
-    {
-      await update($, turn, t => (t ? { ...t, endedAt: Date.now() } : t))
-      if (live) runTicker($, 30_000)
-      // cost and length of the turn that just ended
-      void (async () => {
-        if (live) await measure($)
-        const usd = (await read($, usage))?.usd
-        const t = await read($, turn)
-        await update($, extra, x => ({
-          ...x,
-          lastTurnUsd: usd !== undefined && x.turnStartUsd !== undefined ? usd - x.turnStartUsd : x.lastTurnUsd,
-          lastTurnSecs: t ? Math.round(((t.endedAt ?? Date.now()) - t.startedAt) / 1000) : x.lastTurnSecs,
-        }))
-      })().catch(() => {})
-      await push($, {
-        id: `done-${e.turnId}`, turnId: e.turnId, kind: 'done',
-        label: DONE_LABEL[e.reason] ?? e.reason, depth: 1, isDone: true, isError: e.reason === 'error' || e.reason === 'refusal', at: Date.now(),
-      })
-    }
-    return next(e)
-  })
-
-  // ─── Claude's replies in the chosen color (desktop and phone) ──────────
+  // ─── Drawing ───────────────────────────────────────────────────────────
+  // Claude's replies in the chosen color, where the app can't color them itself
   on('ui.render', { component: 'AssistantMessage' }, async ($, e, next) => {
-    const tc = await read($, textColor)
-    if (tc === 0 || (e.surface !== 'desktop' && e.surface !== 'mobile')) return next(e)
+    const color = await read($, textColor)
+    if (!mustDrawReplies(e.surface, color)) return next(e)
     const els = $.ui.resolve(e)
-    if (!('Code' in els)) return next(e)
-    const color = (TEXT_COLORS[tc] ?? TEXT_COLORS[0]).primary
-    return drawMarkdown(els as never, e.props.text, color)
+    return 'Code' in els ? drawMarkdown(els as never, e.props.text, (TEXT_COLORS[color] ?? TEXT_COLORS[0]).primary) : next(e)
   }).catch(($, e, next) => next(e))
 
-  // ─── Drawing ───────────────────────────────────────────────────────────
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const els = $.ui.resolve(e)
     const started = Date.now()
-    // The pane's whole drawing, run below so that a failure in it is shown instead of a blank pane
-    const drawPane = async () => {
-    const { Box, Text, Button } = els
-    const Svg = 'Svg' in els ? els.Svg : undefined
-    const canSvg = Svg !== undefined
-    const tc = await read($, textColor)
-    const fg = (TEXT_COLORS[tc] ?? TEXT_COLORS[0]).secondary
-    const list = await read($, feed)
-    await read($, tick) // subscribe: each tick redraws the pane
-    await read($, helperRev) // and each change of the helpers' status file
-    const t = await read($, turn)
-    const u = await read($, usage)
-    const s = await read($, split)
-    const x = await read($, extra)
-    const toolCounts = mergeToolCounts(x.toolCounts) // counts kept before the short names merge in
-    const opened = await read($, open)
-    const hiddenNow = await read($, hidden)
-    const off = (s: string) => hiddenNow.includes(s)
-    const maxRows = await read($, feedMax)
-    const isOpen = (k: string) => opened.includes(k)
-    const toggle = (k: string) => update($, open, o => (o.includes(k) ? o.filter(v => v !== k) : [...o, k]))
-    // a section header that folds out
-    const Fold = (k: string, name: string, rest: string) => (
-      <Button key={`fold-${k}`} plain onPress={() => toggle(k)}>
-        <Text mono color={fg}>{'  '}{isOpen(k) ? '▾' : '▸'} <Text bold>{name}</Text>{rest}</Text>
-      </Button>
-    )
-    // a section title, with room above it
-    const Head = (k: string, title: string, rest: string) => (
-      <Box key={`head-${k}`} marginTop={1}>
-        <Text mono bold color="#f9f1a5">{title}<Text color={fg}>{rest}</Text></Text>
-      </Box>
-    )
-    const sub = (rows: { name: string; v: string }[]) =>
-      rows.map((r, i) => (
-        <Text key={r.name} mono dimColor size="footnote">
-          {'      '}{i === rows.length - 1 ? '└─' : '├─'} {r.name}: {r.v}
-        </Text>
-      ))
-
-    const secs = t ? Math.round(((t.endedAt ?? Date.now()) - t.startedAt) / 1000) : 0
-    const running = t !== null && t.endedAt === undefined
-
-    const icon: Record<FeedNode['kind'], string> = {
-      prompt: 'PS>', think: '◆', text: '¶', tool: '▸', agent: '⎇', done: '■',
-    }
-    const color = (n: FeedNode) =>
-      n.isError ? '#e74856'
-        : n.kind === 'prompt' ? '#f9f1a5'
-        : n.kind === 'think' ? '#d670d6'
-        : n.kind === 'tool' ? (n.isDone ? '#16c60c' : '#61d6d6')
-        : n.kind === 'agent' ? '#3b78ff'
-        : fg
-
-    return (
-      <Box flexDirection="column" paddingX={1} gap={1}>
-        <Box flexDirection="column" borderStyle="round" borderColor="#3b78ff" paddingX={1}>
-          <Text mono bold color="#f9f1a5">Windows PowerShell · Claude</Text>
-          <Text mono dimColor={!running} color={running ? '#61d6d6' : undefined}>
-            {t === null
-              ? 'Waiting for the first prompt…'
-              : `${running ? `● running ${fmtDur(secs)}` : `○ idle · last turn ${fmtDur(secs)}`} · ${t.steps} steps · ${t.tools} tools · ${fmt(t.outTokens)} tok out`}
-          </Text>
-          {!off('colors') && <Box flexDirection="row" flexWrap="wrap" alignItems="center" gap={1} marginTop={1}>
-            <Text mono dimColor>Text color:</Text>
-            {TEXT_COLORS.map((c, i) => (
-              <Button
-                key={`color-${c.name}`}
-                variant={i === tc ? 'primary' : 'secondary'}
-                onPress={() => chooseTextColor($, i)}
-              >
-                <Text mono color={c.primary} bold={i === tc}>{i === tc ? `● ${c.name}` : c.name}</Text>
-              </Button>
-            ))}
-          </Box>}
-        </Box>
-
-        {/* ── Codex / Gemini ── */}
-        {!off('helpers') && delegationsBox(els as never, fg, currentStatus())}
-
-        {/* ── Tokens ── */}
-        {!off('tokens') && <Box flexDirection="column" borderStyle="round" borderColor="#3a3a3a" paddingX={1}>
-          {u === null ? (
-            <Text mono dimColor>Tokens: measuring…</Text>
-          ) : (
-            <Box flexDirection="column">
-              {u.limits.map(l => (
-                <Box key={l.kind} flexDirection="row" alignItems="center" gap={1}>
-                  {canSvg && Svg
-                    ? <Svg source={ring(l.percentUsed, limitColor(l.percentUsed))} alt={`${l.percentUsed}% used`} width={36} height={36} />
-                    : null}
-                  <Box flexDirection="column">
-                    <Text mono bold color={limitColor(l.percentUsed)}>
-                      {limitName(l.kind)}: {l.percentUsed}% used
-                    </Text>
-                    <Text mono dimColor size="footnote">{resetIn(l.resetsAt).replace(/^ · /, '')}</Text>
-                    {(() => {
-                      // burn rate, and when the limit would be hit at this pace
-                      const rate = burnRate(x.history, l.kind)
-                      if (rate === undefined) return <Text mono dimColor size="footnote">pace: measuring…</Text>
-                      if (rate <= 0.05) return <Text mono dimColor size="footnote">pace: ~0%/h</Text>
-                      const msToFull = ((100 - l.percentUsed) / rate) * 3_600_000
-                      const resetMs = l.resetsAt ? new Date(l.resetsAt).getTime() - Date.now() : Infinity
-                      const hits = msToFull < resetMs
-                      return (
-                        <Text mono size="footnote" color={hits ? '#f9a825' : '#16c60c'}>
-                          pace: {rate.toFixed(1)}%/h · {hits ? `full at ~${clock(Date.now() + msToFull)} (in ${fmtHM(msToFull)})` : 'won’t hit the limit before reset'}
-                        </Text>
-                      )
-                    })()}
-                  </Box>
-                </Box>
-              ))}
-              {u.limits.length === 0 && <Text mono dimColor>Rate limits: none reported yet</Text>}
-
-              {Head('ctx', 'Context', `: ${fmt(u.contextTokens)} / ${fmt(u.window)} (${Math.round((u.contextTokens / Math.max(1, u.window)) * 100)}%)`)}
-              {u.model !== '' && (
-                <Text mono dimColor size="footnote">
-                  {'  '}model: {u.model}
-                  {u.autoCompactOn && u.autoCompactAt
-                    ? ` · auto-compact at ${fmt(u.autoCompactAt)} (${fmt(Math.max(0, u.autoCompactAt - u.contextTokens))} left)`
-                    : ' · auto-compact off'}
-                </Text>
-              )}
-              {u.categories.map((c, i) => {
-                const last = i === u.categories.length - 1 && u.free === 0
-                const branch = last ? '└─' : '├─'
-                // fold-outs for the categories that have a list behind them
-                if (/^MCP tools/i.test(c.name) && u.mcpServers.length > 0) {
-                  return (
-                    <Box key={c.name} flexDirection="column">
-                      {Fold('mcp', c.name, `: ${fmt(c.tokens)} (${u.mcpServers.length} servers)`)}
-                      {isOpen('mcp') && sub(u.mcpServers.map(m => ({ name: m.name, v: `${fmt(m.tokens)} · ${m.tools} tools` })))}
-                    </Box>
-                  )
-                }
-                if (/^Memory/i.test(c.name) && u.memory.length > 0) {
-                  return (
-                    <Box key={c.name} flexDirection="column">
-                      {Fold('mem', c.name, `: ${fmt(c.tokens)} (${u.memory.length} files)`)}
-                      {isOpen('mem') && sub(u.memory.map(m => ({ name: m.name, v: fmt(m.tokens) })))}
-                    </Box>
-                  )
-                }
-                if (/^Skills/i.test(c.name) && u.skills.length > 0) {
-                  return (
-                    <Box key={c.name} flexDirection="column">
-                      {Fold('skills', c.name, `: ${fmt(c.tokens)} (${u.skillsIncluded}/${u.skillsTotal} skills)`)}
-                      {isOpen('skills') && sub(u.skills.slice(0, 15).map(m => ({ name: m.name, v: fmt(m.tokens) })))}
-                    </Box>
-                  )
-                }
-                return (
-                  <Text key={c.name} mono color={fg}>
-                    {'  '}{branch} <Text bold>{c.name}</Text>: {fmt(c.tokens)}
-                  </Text>
-                )
-              })}
-              {u.free > 0 && <Text mono dimColor>{'  '}└─ <Text bold>Free space</Text>: {fmt(u.free)}</Text>}
-
-              {Head('total', 'Tokens since opened', `: ${fmt(s.input + s.cacheRead + s.cacheWrite + s.thinking + s.text + s.tools)}`)}
-              <Text mono color={fg}>{'  '}├─ <Text bold>Input (new)</Text>: {fmt(s.input)}</Text>
-              <Text mono color={fg}>{'  '}├─ <Text bold>Cache read</Text>: {fmt(s.cacheRead)}</Text>
-              <Text mono color={fg}>{'  '}├─ <Text bold>Cache write</Text>: {fmt(s.cacheWrite)}</Text>
-              <Text mono color={fg}>{'  '}└─ <Text bold>Output</Text>: {fmt(s.thinking + s.text + s.tools)}</Text>
-              <Text mono color="#d670d6">
-                {'      '}├─ <Text bold>Thinking</Text> ≈ {fmt(s.thinking)}{s.thinkingHidden ? '  (text hidden by the API)' : ''}
-              </Text>
-              <Text mono color={fg}>{'      '}├─ <Text bold>Text</Text> ≈ {fmt(s.text)}</Text>
-              <Text mono color="#61d6d6">{'      '}└─ <Text bold>Tool calls</Text> ≈ {fmt(s.tools)}</Text>
-              {(() => {
-                const read = s.cacheRead + s.cacheWrite + s.input
-                return read > 0
-                  ? <Text mono dimColor size="footnote">{'  '}cache hit rate: {Math.round((s.cacheRead / read) * 100)}% of input read from cache</Text>
-                  : null
-              })()}
-
-              {toolCounts.length > 0 && (
-                <Box flexDirection="column">
-                  {Fold('tools', 'Tools used', `: ${toolCounts.reduce((a, c) => a + c.count, 0)} calls`)}
-                  {isOpen('tools')
-                    ? sub(toolCounts.slice(0, 15).map(c => ({ name: c.name, v: `${c.count}×` })))
-                    : <Text mono dimColor size="footnote">{'      '}{toolCounts.slice(0, 4).map(c => `${c.name} ${c.count}×`).join(' · ')}</Text>}
-                </Box>
-              )}
-
-              {u.usd !== undefined && (
-                <Box flexDirection="column">
-                  {Head('cost', 'Cost', ` (API-equivalent estimate): $${u.usd.toFixed(2)}`)}
-                  {x.lastTurnUsd !== undefined && (
-                    <Text mono color={fg}>{'  '}├─ <Text bold>Last turn</Text>: ${x.lastTurnUsd.toFixed(2)}{x.lastTurnSecs !== undefined ? ` in ${fmtDur(x.lastTurnSecs)}` : ''}</Text>
-                  )}
-                  {x.runStartAt !== undefined && x.runStartUsd !== undefined && Date.now() - x.runStartAt > 60_000 && (
-                    <Text mono color={fg}>
-                      {'  '}└─ <Text bold>Since opened</Text>: {fmtHM(Date.now() - x.runStartAt)} · ${(u.usd - x.runStartUsd).toFixed(2)} · ${(((u.usd - x.runStartUsd) / (Date.now() - x.runStartAt)) * 3_600_000).toFixed(2)}/h
-                    </Text>
-                  )}
-                </Box>
-              )}
-            </Box>
-          )}
-        </Box>}
-
-        {!off('feed') && list.length === 0 && <Text mono dimColor>PS C:\Claude&gt; _</Text>}
-
-        {!off('feed') && <Box flexDirection="column">
-          {uniqueKeys(newestFirst(maxRows > 0 ? list.slice(-maxRows) : list)).map(({ node: n, key }) => {
-            const indent = n.depth === 0 ? '' : '  '.repeat(n.depth - 1) + '├─ '
-            const status = n.kind === 'prompt' || n.kind === 'done' ? '' : n.isDone ? (n.isError ? ' ✗' : ' ✓') : ' …'
-            return (
-              <Box key={key} flexDirection="column" marginTop={n.kind === 'prompt' ? 1 : 0}>
-                <Text mono color={color(n)} bold={n.kind === 'prompt'}>
-                  {indent}{icon[n.kind]} {n.kind === 'prompt' ? `C:\\Claude> ${n.label}` : n.label}{status}
-                </Text>
-                {n.detail !== undefined && n.detail !== '' && (
-                  <Text mono dimColor italic={n.kind === 'think'} size="footnote">
-                    {/* one line, like every other row: line breaks in thinking text kept the app from painting the pane */}
-                    {'  '.repeat(Math.max(1, n.depth + 1))}{n.kind === 'think' ? `…${clip(n.detail.slice(-400), 400)}` : clip(n.detail, 220)}
-                  </Text>
-                )}
-              </Box>
-            )
-          })}
-        </Box>}
-      </Box>
-    )
-    }
-
+    drawn.count++
     try {
-      const tree = await drawPane()
-      renderCount++
-      lastRenderAt = Date.now()
-      lastRenderMs = lastRenderAt - started
-      lastRenderError = ''
+      // each value read here redraws the pane when it changes; the clock and the helpers' file too
+      await read($, tick)
+      await read($, helperRev)
+      const v: View = {
+        now: started, helpers: currentStatus(),
+        feed: await read($, feed), turn: await read($, turn), usage: await read($, usage), waiting: await read($, waiting),
+        totals: await read($, totals), extra: await read($, extra), split: await read($, split),
+        color: await read($, textColor), open: await read($, open), hidden: await read($, hidden), feedMax: await read($, feedMax),
+      }
+      const tree = e.props.placement === 'widget' ? drawWidget(els as never, v) : drawPane(els as never, v, e.surface, {
+        toggle: part => update($, open, o => (o.includes(part) ? o.filter(p => p !== part) : [...o, part])),
+        pickColor: color => pickColor($, color),
+      })
+      drawn.error = ''
       return tree
     } catch (err) {
       // never leave the pane blank: say what failed
-      lastRenderError = String((err as Error)?.message ?? err).replace(/\s+/g, ' ').slice(0, 300)
-      renderCount++
-      lastRenderAt = Date.now()
+      drawn.error = clip((err as Error)?.message ?? err, 300)
       const { Box, Text } = els
       return (
         <Box flexDirection="column" paddingX={1} gap={1}>
           <Text mono bold color="#f9f1a5">Windows PowerShell · Claude</Text>
-          <Text mono color="#e74856">The activity pane could not draw: {lastRenderError}</Text>
+          <Text mono color="#e74856">The activity pane could not draw: {drawn.error}</Text>
           <Text mono dimColor>Type /activity to retry. Its reply says what the mod sees.</Text>
         </Box>
       )
+    } finally {
+      drawn.at = Date.now()
+      drawn.ms = drawn.at - started
     }
+  }).catch(($, e, next) => {
+    drawn.error = clip(next.error?.message ?? 'the drawing was refused', 300)
+    const { Box, Text } = $.ui.resolve(e)
+    return <Box paddingX={1}><Text>This version of the app can't draw the activity pane: {drawn.error}</Text></Box>
   })
 }

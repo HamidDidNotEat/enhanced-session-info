@@ -21,6 +21,8 @@ function engine(on: On, onOpen: () => void = () => {}, onRead: () => void = () =
   mock.env(on, { DELEGATIONS_STATUS_FILE: 'C:\\none.json' })
   on('fs.read', () => { onRead(); throw new Error('ENOENT') })
   on('session.surfaces', () => ({ value: [] })) // a window, when there is one, comes in session.start or session.attach
+  on('session.messages', () => ({ value: [] }))
+  on('agent.list', () => ({ value: [{ id: 'a1', type: 'Explore', description: 'Look into the logs' }] }) as never)
   on('ui.open', () => { onOpen(); return { value: { isPlaced: true } } })
   on('ui.panes', () => ({ value: [] }))
   on('command.register', () => ({ value: { command: 'activity' } }))
@@ -44,7 +46,11 @@ test('a subagent row closes when it finishes and stays with its turn', async ($,
   await loose($).tool.call({ tool: 'Read', file_path: 'C:\\x\\app.log', agentId: 'a1' })
 
   let ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  expect((await ui.find({ type: 'Text', text: /subagent/ }))?.text).toContain('…')
+  // its type and task head the row; its own steps sit under it, one level deeper than the main loop's
+  expect((await ui.find({ type: 'Text', text: /├─ ⎇ Explore/ }))?.text).toMatch(/Look into the logs …/)
+  const read = await ui.find({ type: 'Text', text: /▸ Read/ })
+  const bash = await ui.find({ type: 'Text', text: /▸ Bash/ })
+  expect(read!.text.indexOf('▸')).toBeGreaterThan(bash!.text.indexOf('▸'))
   await ui.unmount()
 
   await $.turn.complete(done('s1', 'a1'))
@@ -53,13 +59,13 @@ test('a subagent row closes when it finishes and stays with its turn', async ($,
   await $.turn.start({ text: 'second prompt', turnId: 'm2' })
 
   ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  expect((await ui.find({ type: 'Text', text: /subagent/ }))?.text).toContain('✓')
+  expect((await ui.find({ type: 'Text', text: /├─ ⎇ Explore/ }))?.text).toMatch(/Look into the logs ✓ {2}▸ 1 step$/)
   expect((await ui.find({ type: 'Text', text: /first prompt/ }))?.text).toContain('C:\\Claude>')
   expect((await ui.find({ type: 'Text', text: /answered/ }))?.text).toContain('■')
-  // the subagent's own tool sits one level deeper than the main loop's
-  const read = await ui.find({ type: 'Text', text: /▸ Read/ })
-  const bash = await ui.find({ type: 'Text', text: /▸ Bash/ })
-  expect(read!.text.indexOf('▸')).toBeGreaterThan(bash!.text.indexOf('▸'))
+  // done, it folds its steps away until pressed
+  expect(await ui.find({ type: 'Text', text: /▸ Read/ })).toBeUndefined()
+  await ui.press({ key: 'fold-agent:a1' })
+  expect((await ui.find({ type: 'Text', text: /▸ Read/ }))?.text).toContain('app.log')
   await ui.unmount()
 })
 

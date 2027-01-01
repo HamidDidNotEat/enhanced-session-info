@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { appendReadings, burnRate, mergeToolCounts, shortTool, splitOutput } from '../hooks/calc.js'
+import { appendReadings, burnRate, fmt, fmtBig, fmtDur, fmtHM, mergeToolCounts, resetIn, shortTool, splitOutput } from '../hooks/calc.js'
 import type { Reading } from '../hooks/calc.js'
 
 test('hidden thinking is what is left of the output, not tool calls', async () => {
@@ -64,4 +64,19 @@ test('MCP tool names are shortened, even when the server name has underscores', 
     { name: 'mcp__ccd_turn__update_plan', count: 21 },
     { name: 'mcp:update_plan', count: 4 },
   ])).toEqual([{ name: 'Edit', count: 50 }, { name: 'mcp:update_plan', count: 25 }])
+})
+
+test('durations and reset times never read "60m"', () => {
+  expect([0, 59.4, 59.6, 125, 3599.6, 4500].map(fmtDur)).toEqual(['0s', '59s', '1m 00s', '2m 05s', '1h 00m', '1h 15m'])
+  expect([30_000, 3_599_000, 7_199_000, 86_399_000, 270_000_000].map(fmtHM)).toEqual(['1m', '1h 00m', '2h 00m', '1d 0h', '3d 3h'])
+  const now = Date.now()
+  expect(resetIn(new Date(now + 3 * 3_600_000 - 20_000).toISOString(), now)).toMatch(/^resets in 3h 00m \(\d\d:\d\d\)$/)
+  expect(resetIn(new Date(now + 6 * 86_400_000).toISOString(), now)).toBe('resets in 6d 0h')
+  expect(resetIn(new Date(now - 1).toISOString(), now)).toBe('')
+  expect(resetIn(undefined, now)).toBe('')
+})
+
+test('token counts keep their unit at the edges', () => {
+  expect([950, 12_345, 999_949, 999_950, 1_250_000].map(fmt)).toEqual(['950', '12.3k', '999.9k', '1.00M', '1.25M'])
+  expect([999_950, 1_672_960, 9_949_999, 9_950_000, 362_400_000, 999_600_000, 2_220_000_000].map(fmtBig)).toEqual(['1.0M', '1.7M', '9.9M', '10M', '362M', '1.00B', '2.22B'])
 })

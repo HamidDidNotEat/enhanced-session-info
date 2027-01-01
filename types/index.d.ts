@@ -1,15 +1,19 @@
-export type NodeKind = 'prompt' | 'think' | 'text' | 'tool' | 'agent' | 'done'
+export type NodeKind = 'prompt' | 'think' | 'text' | 'tool' | 'agent' | 'compact' | 'done'
 
 export type FeedNode = {
   id: string
   turnId: string
   kind: NodeKind
   label: string
-  detail?: string
-  depth: number
+  title?: string // what it is about, in a few words
+  detail?: string // the longer line under it
+  note?: string // what went wrong, in one line
   isDone: boolean
   isError?: boolean
-  at: number
+  isDraft?: boolean // a tool call Claude is still writing
+  at: number // when it started; 0 for a row read back from the conversation
+  endedAt?: number
+  agentId?: string // the subagent this row belongs to, or is
 }
 
 export type TurnInfo = {
@@ -19,12 +23,19 @@ export type TurnInfo = {
   tools: number
   steps: number
   outTokens: number
+  model?: string
+  effort?: string
 }
+
+// Tokens of every Claude Code session on this computer, over 2, 7, 14 and 30
+// days, and day by day (30 figures, today last). `pct` is there while the very
+// first count is still reading the transcripts.
+export type TokenTotals = { d2: number; d7: number; d14: number; d30: number; days: number[]; at: number; files: number; pct?: number }
 
 export type UsageInfo = {
   contextTokens: number
   window: number
-  categories: { name: string; tokens: number }[]
+  categories: { id: string; name: string; tokens: number }[]
   limits: { kind: string; percentUsed: number; resetsAt?: string }[]
   usd?: number
   startedAt: number
@@ -37,6 +48,7 @@ export type UsageInfo = {
   skills: { name: string; tokens: number }[]
   skillsIncluded: number
   skillsTotal: number
+  cache?: { ttl: '5m' | '1h'; expiresAt?: number; recacheTokens?: number } // the prompt cache
 }
 
 // Things the pane remembers across turns
@@ -60,6 +72,9 @@ export type OutSplit = {
   thinkingHidden: boolean // some thinking came without its text (the API hides it)
 }
 
+// Claude waits on the person: for what, and since when
+export type Waiting = { for: string; since: number }
+
 declare module 'claude-code' {
   interface PluginState {
     'enhanced-session-info': {
@@ -74,6 +89,8 @@ declare module 'claude-code' {
       helperRev: Shaped<number>
       hidden: Shaped<string[]>
       feedMax: Shaped<number>
+      totals: Shaped<TokenTotals | null>
+      waiting: Shaped<Waiting | null>
     }
   }
 }

@@ -12,7 +12,7 @@ type Run = {
   started?: string; tokens?: Tokens
 }
 type Last = { task: string; status: 'done' | 'fail' | string; ended?: string; seconds?: number; tokens?: Tokens; model?: string; preview?: string; transcript?: string }
-type Today = { day: string; runs: number; tokens: number }
+type Today = { day: string; runs: number; tokens: number; models?: Record<string, { runs?: number; tokens?: number; api_calls_est?: number }> }
 type CodexLimits = {
   plan?: string; limit_reached?: unknown; checked?: string
   windows?: { name: string; left_percent: number; window_minutes?: number; resets_at?: string }[]
@@ -39,8 +39,38 @@ export async function statusPath($: EngineInterface): Promise<string> {
 
 export const currentStatus = () => lastGood
 
+// ─── Gemini daily limits the person typed in (limits.json, beside the status file) ───
+// { gemini: { "<model>": { requests_per_day: n } } }; read every 30 s at most
+export type DailyLimits = Record<string, number>
+let limitsText = ''
+let limitsGood: DailyLimits = {}
+let limitsAt = 0
+export const currentLimits = () => limitsGood
+async function readLimits($: EngineInterface): Promise<boolean> {
+  if (Date.now() - limitsAt < 30_000) return false
+  limitsAt = Date.now()
+  const p = (await statusPath($)).replace(/status\.json$/i, 'limits.json')
+  let text: string
+  try { text = await $.fs.read(p) } catch { text = '' }
+  if (text === limitsText) return false
+  limitsText = text
+  const out: DailyLimits = {}
+  try {
+    const g = (JSON.parse(text.replace(/^﻿/, '')) as { gemini?: Record<string, { requests_per_day?: unknown }> }).gemini ?? {}
+    for (const [name, v] of Object.entries(g)) if (typeof v?.requests_per_day === 'number' && v.requests_per_day > 0) out[name] = v.requests_per_day
+  } catch { /* missing or half-written: no limits */ }
+  limitsGood = out
+  return true
+}
+
 /** Reads the file; returns the parsed status and whether it changed. */
 export async function readStatus($: EngineInterface): Promise<{ status: Status | null; changed: boolean }> {
+  const limitsChanged = await readLimits($).catch(() => false)
+  const r = await readStatusFile($)
+  return { status: r.status, changed: r.changed || limitsChanged }
+}
+
+async function readStatusFile($: EngineInterface): Promise<{ status: Status | null; changed: boolean }> {
   let text: string
   try {
     text = await $.fs.read(await statusPath($))
@@ -133,6 +163,42 @@ const pacificDay = () => {
   }
 }
 
+// The Pacific day a moment falls on (Gemini's quotas reset at midnight Pacific)
+const dayInPacific = (iso: string) => {
+  try {
+    return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(iso))
+  } catch { return '' }
+}
+// Next midnight Pacific, in local time
+export function pacificResetLocal(now = new Date()): string {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Los_Angeles', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(now)
+    const h = Number(parts.find(p => p.type === 'hour')?.value ?? 0)
+    const m = Number(parts.find(p => p.type === 'minute')?.value ?? 0)
+    const at = new Date(now.getTime() + ((24 * 60 - (h * 60 + m)) * 60 - now.getSeconds()) * 1000)
+    return `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`
+  } catch { return 'midnight Pacific' }
+}
+
+// Pro and Flash: each family's limit (the largest typed in for its models) and today's requests
+export type Family = { name: string; limit: number; used: number }
+export function geminiFamilies(limits: Record<string, number>, todayModels?: Today['models']): Family[] {
+  const famOf = (model: string) => (/flash/i.test(model) ? 'Flash' : /pro/i.test(model) ? 'Pro' : model)
+  const fams = new Map<string, Family>()
+  for (const [model, rpd] of Object.entries(limits)) {
+    const name = famOf(model)
+    const f = fams.get(name) ?? { name, limit: 0, used: 0 }
+    f.limit = Math.max(f.limit, rpd)
+    fams.set(name, f)
+  }
+  for (const [model, u] of Object.entries(todayModels ?? {})) {
+    const f = fams.get(famOf(model))
+    if (f) f.used += Number(u?.api_calls_est ?? 0)
+  }
+  const order = (n: string) => (n === 'Pro' ? 0 : n === 'Flash' ? 1 : 2)
+  return [...fams.values()].sort((a, b) => order(a.name) - order(b.name))
+}
+
 // ─── Drawing ─────────────────────────────────────────────────────────────
 type Els = {
   Box: (props: Record<string, unknown>, ...children: unknown[]) => RenderElement
@@ -176,10 +242,16 @@ function toolBlock(
       leftColor = min < 10 ? '#e74856' : min < 30 ? '#f9a825' : '#16c60c'
     }
   } else {
-    const models = Object.entries((t as ToolStatus<GeminiLimits>).limits?.models ?? {})
-    const estLeft = models.map(([, m]) => m.requests_left_est).filter((v): v is number => typeof v === 'number')
-    left = estLeft.length > 0 ? `~${Math.min(...estLeft)} requests left today (estimate)` : 'no quota figure from Google'
-    leftColor = estLeft.length > 0 && Math.min(...estLeft) < 10 ? '#f9a825' : fg
+    const fams = geminiFamilies(currentLimits(), t.today?.day === pacificDay() ? t.today?.models : undefined)
+    const quotaHit = last?.status !== 'done' && /^QUOTA/.test(last?.preview ?? '') && last?.ended !== undefined && dayInPacific(last.ended) === pacificDay()
+    if (fams.length === 0) {
+      left = 'no daily limits set (limits.json)'
+    } else {
+      left = fams.map(f => `${f.name} ~${Math.max(0, f.limit - f.used)}/${f.limit} left`).join(' · ') + ` · resets ${pacificResetLocal()}`
+      const min = Math.min(...fams.map(f => (f.limit - f.used) / f.limit))
+      leftColor = min <= 0 ? '#e74856' : min < 0.2 ? '#f9a825' : '#16c60c'
+    }
+    if (quotaHit) { left = `Google says the quota is used up (429) · ${left}`; leftColor = '#e74856' }
   }
 
   // today (rolls over lazily: a stale day counts as 0)

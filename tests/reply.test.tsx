@@ -1,4 +1,5 @@
 import { expect, test } from 'claude-code/testing'
+import type { On } from 'claude-code'
 
 const PANE = {
   plugin: 'enhanced-session-info',
@@ -28,7 +29,33 @@ const x = 1
 ---
 `
 
+test('the app colors the replies itself: its own drawing stays, only the words change color', async ($, on) => {
+  const looks: { style?: { AssistantMessage?: { color?: string; padding?: number } } }[] = []
+  on('theme.set', (_, e) => { looks.push(e as never); return { value: { isDrawn: true, requestId: 'look' } } })
+  on('store.set', () => ({ value: undefined }))
+  on('ui.render', ($, e) => {
+    const { Text } = $.ui.resolve(e)
+    return <Text>engine</Text>
+  })
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await pane.press({ key: 'color-Green' })
+  expect(looks.at(-1)?.style?.AssistantMessage).toMatchObject({ color: '#3ff23f', padding: 0 })
+  const ui = await $.ui.mount({ plugin: 'enhanced-session-info', surface: 'desktop', component: 'AssistantMessage', props: { text: REPLY, isFirstOfReply: true } })
+  expect((await ui.find({ type: 'Text' }))?.text).toBe('engine')
+  await ui.unmount()
+  await pane.press({ key: 'color-White' })
+  expect(looks.at(-1)?.style).toBeUndefined() // white is the app's own
+  await pane.unmount()
+})
+
+// An app that can't color replies: the mod draws them
+const noStyle = (on: On) => on('theme.set', (_, e) => {
+  if ('style' in e) throw new Error('unknown attribute style')
+  return { value: { isDrawn: true, requestId: 'look' } }
+})
+
 test('a reply is redrawn in the chosen color, with its formatting', async ($, on) => {
+  noStyle(on)
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.panes', () => ({ value: [] }))
   on('store.set', () => ({ value: undefined }))
@@ -53,6 +80,7 @@ test('a reply is redrawn in the chosen color, with its formatting', async ($, on
 })
 
 test('odd markdown still draws (empty or unclosed code, lone pipes, deep lists)', async ($, on) => {
+  noStyle(on)
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.panes', () => ({ value: [] }))
   on('store.set', () => ({ value: undefined }))

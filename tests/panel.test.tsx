@@ -65,7 +65,7 @@ test('the token panel shows the extra figures and folds out lists', async ($, on
     expect(await ui.find({ type: 'Text', text: /Since opened/ })).toBeUndefined()
     expect(await ui.find({ type: 'Text', text: /server-a/ })).toBeUndefined()
     await ui.press({ key: 'fold-mcp' })
-    expect((await ui.find({ type: 'Text', text: /server-a/ }))?.text).toContain('9.0k · 1 tools')
+    expect((await ui.find({ type: 'Text', text: /server-a/ }))?.text).toContain('9.0k · 1 tool')
     await ui.press({ key: 'fold-mcp' }) // fold it back for the next surface
     await ui.unmount()
   }
